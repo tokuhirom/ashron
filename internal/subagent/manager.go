@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/tokuhirom/ashron/internal/api"
-	"github.com/tokuhirom/ashron/internal/config"
 )
 
 type AgentStatus string
@@ -55,19 +54,24 @@ type managerAgent struct {
 	logBuf strings.Builder
 }
 
+// Runner works on a conversation until the model is done and returns it with
+// everything that was added. onText receives the model's text as it arrives.
+type Runner func(ctx context.Context, messages []api.Message, onText func(string)) ([]api.Message, error)
+
+// runTimeout stops subagents that never finish.
+const runTimeout = 30 * time.Minute
+
 type Manager struct {
-	mu        sync.RWMutex
-	apiClient *api.Client
-	ctxConfig *config.ContextConfig
-	agents    map[string]*managerAgent
-	nextID    uint64
+	mu     sync.RWMutex
+	run    Runner
+	agents map[string]*managerAgent
+	nextID uint64
 }
 
-func NewManager(client *api.Client, ctxConfig *config.ContextConfig) *Manager {
+func NewManager(run Runner) *Manager {
 	return &Manager{
-		apiClient: client,
-		ctxConfig: ctxConfig,
-		agents:    make(map[string]*managerAgent),
+		run:    run,
+		agents: make(map[string]*managerAgent),
 	}
 }
 
@@ -122,7 +126,13 @@ func (m *Manager) SendInput(id, input string) error {
 	return m.startRun(id)
 }
 
+// Wait blocks until the subagent finished or the timeout passed.
 func (m *Manager) Wait(id string, timeout time.Duration) (AgentSnapshot, bool, error) {
+	return m.WaitContext(context.Background(), id, timeout)
+}
+
+// WaitContext is Wait that also returns when ctx is cancelled.
+func (m *Manager) WaitContext(ctx context.Context, id string, timeout time.Duration) (AgentSnapshot, bool, error) {
 	m.mu.RLock()
 	ag, ok := m.agents[id]
 	if !ok {
@@ -137,6 +147,8 @@ func (m *Manager) Wait(id string, timeout time.Duration) (AgentSnapshot, bool, e
 	}
 
 	select {
+	case <-ctx.Done():
+		return AgentSnapshot{}, false, ctx.Err()
 	case <-done:
 		s, err := m.Snapshot(id)
 		return s, false, err
@@ -245,7 +257,7 @@ func (m *Manager) startRun(id string) error {
 		m.mu.Unlock()
 		return fmt.Errorf("subagent not found: %s", id)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
 	ag.cancel = cancel
 	ag.status = AgentStatusRunning
 	ag.updatedAt = time.Now()
@@ -254,65 +266,35 @@ func (m *Manager) startRun(id string) error {
 	copy(messages, ag.messages)
 	m.mu.Unlock()
 
-	stream, err := m.apiClient.StreamChatCompletionWithTools(ctx, messages, nil)
-	if err != nil {
-		cancel()
-		m.mu.Lock()
-		ag.status = AgentStatusFailed
-		ag.err = err.Error()
-		ag.updatedAt = time.Now()
-		close(done)
-		m.mu.Unlock()
-		return nil
-	}
-
 	go func() {
+		defer close(done)
 		defer cancel()
-		var sb strings.Builder
-		status := AgentStatusCompleted
-		errText := ""
 
-		for ev := range stream {
-			if ev.Error != nil {
-				status = AgentStatusFailed
-				errText = ev.Error.Error()
-				break
-			}
-			if ev.Data == nil {
-				continue
-			}
-			for _, ch := range ev.Data.Choices {
-				if ch.Delta.Content != "" {
-					sb.WriteString(ch.Delta.Content)
-					ag.logMu.Lock()
-					ag.logBuf.WriteString(ch.Delta.Content)
-					ag.logMu.Unlock()
-				}
-			}
-		}
+		result, err := m.run(ctx, messages, func(text string) {
+			ag.logMu.Lock()
+			ag.logBuf.WriteString(text)
+			ag.logMu.Unlock()
+		})
 
-		if ctx.Err() == context.DeadlineExceeded {
-			status = AgentStatusFailed
-			errText = "subagent timed out"
-		} else if ctx.Err() == context.Canceled && status == AgentStatusCompleted {
-			status = AgentStatusCanceled
-		}
-
-		output := strings.TrimSpace(sb.String())
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		cur, ok := m.agents[id]
-		if !ok {
-			return
+		ag.updatedAt = time.Now()
+		if len(result) > 0 {
+			ag.messages = result
 		}
-		cur.status = status
-		cur.output = output
-		cur.err = errText
-		cur.updatedAt = time.Now()
-		if output != "" {
-			cur.messages = append(cur.messages, api.Message{Role: "assistant", Content: output})
+		if n := len(result); n > len(messages) && result[n-1].Role == "assistant" {
+			ag.output = strings.TrimSpace(result[n-1].Content)
 		}
-		close(done)
+		switch {
+		case ctx.Err() == context.DeadlineExceeded:
+			ag.status, ag.err = AgentStatusFailed, "subagent timed out"
+		case ctx.Err() != nil:
+			ag.status = AgentStatusCanceled
+		case err != nil:
+			ag.status, ag.err = AgentStatusFailed, err.Error()
+		default:
+			ag.status = AgentStatusCompleted
+		}
 	}()
 
 	return nil

@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -21,7 +22,7 @@ type FetchURLArgs struct {
 	Timeout int    `json:"timeout_seconds"`
 }
 
-func FetchURL(cfg *config.ToolsConfig, toolCallID string, argsJSON string) api.ToolResult {
+func FetchURL(ctx context.Context, cfg *config.ToolsConfig, toolCallID string, argsJSON string) api.ToolResult {
 	result := api.ToolResult{ToolCallID: toolCallID}
 
 	var args FetchURLArgs
@@ -42,7 +43,7 @@ func FetchURL(cfg *config.ToolsConfig, toolCallID string, argsJSON string) api.T
 	}
 
 	client := &http.Client{Timeout: timeout}
-	req, err := http.NewRequest(http.MethodGet, args.URL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, args.URL, nil)
 	if err != nil {
 		result.Error = err
 		result.Output = fmt.Sprintf("Error: Failed to create request - %v", err)

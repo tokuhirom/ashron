@@ -3,8 +3,6 @@ package tools
 import (
 	"sync"
 
-	"github.com/tokuhirom/ashron/internal/api"
-	"github.com/tokuhirom/ashron/internal/config"
 	"github.com/tokuhirom/ashron/internal/subagent"
 )
 
@@ -13,10 +11,11 @@ var (
 	subagentManager *subagent.Manager
 )
 
-func ConfigureSubagentRuntime(client *api.Client, ctxCfg *config.ContextConfig) {
+// ConfigureSubagentRuntime sets how subagents created from now on are run.
+func ConfigureSubagentRuntime(run subagent.Runner) {
 	subagentMu.Lock()
 	defer subagentMu.Unlock()
-	subagentManager = subagent.NewManager(client, ctxCfg)
+	subagentManager = subagent.NewManager(run)
 }
 
 func getSubagentManager() *subagent.Manager {
@@ -44,15 +43,6 @@ func GetSubagentsSummary() []SubagentSummary {
 		out[i] = SubagentSummary{ID: s.ID, LastLine: s.LastLine}
 	}
 	return out
-}
-
-// GetSubagentLog returns the full accumulated log for the given subagent.
-func GetSubagentLog(id string) (string, error) {
-	mgr := getSubagentManager()
-	if mgr == nil {
-		return "", nil
-	}
-	return mgr.GetLog(id)
 }
 
 // CancelAllRunningSubagents cancels and closes all currently running subagents.

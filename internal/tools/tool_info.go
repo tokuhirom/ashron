@@ -1,6 +1,8 @@
 package tools
 
 import (
+	"context"
+
 	"github.com/tokuhirom/ashron/internal/api"
 	"github.com/tokuhirom/ashron/internal/config"
 )
@@ -11,6 +13,9 @@ type ToolInfo struct {
 	Description string                 `json:"description"`
 	Parameters  api.FunctionParameters `json:"parameters"`
 	callback    func(toolsConfig *config.ToolsConfig, toolCallID string, args string) api.ToolResult
+	// ctxCallback is used instead of callback by tools that can take long and
+	// therefore stop when the user cancels.
+	ctxCallback func(ctx context.Context, toolsConfig *config.ToolsConfig, toolCallID string, args string) api.ToolResult
 }
 
 // GetAllTools contains the metadata for all available tools
@@ -32,37 +37,22 @@ func GetAllTools() []ToolInfo {
 			callback: nil, // handled directly in Executor.Execute
 		},
 		{
-			Name:        "mcp_call",
-			Description: "Call a tool on a configured external MCP server",
-			Parameters: api.FunctionParameters{
-				Type: "object",
-				Properties: map[string]api.FunctionProperty{
-					"server": {
-						Type:        "string",
-						Description: "MCP server name from config mcp_servers",
-					},
-					"tool": {
-						Type:        "string",
-						Description: "Tool name exposed by the target MCP server",
-					},
-					"arguments": {
-						Type:        "object",
-						Description: "Tool arguments object passed to MCP tools/call",
-					},
-				},
-				Required: []string{"server", "tool"},
-			},
-			callback: MCPCall,
-		},
-		{
 			Name:        "read_file",
-			Description: "Read the contents of a file",
+			Description: "Read a text file. Every line is prefixed with its line number and a tab, which are not part of the file. Returns up to 2000 lines; use offset and limit for the rest of a large file.",
 			Parameters: api.FunctionParameters{
 				Type: "object",
 				Properties: map[string]api.FunctionProperty{
 					"path": {
 						Type:        "string",
 						Description: "The file path to read",
+					},
+					"offset": {
+						Type:        "integer",
+						Description: "First line to read, 1-based (default: 1)",
+					},
+					"limit": {
+						Type:        "integer",
+						Description: "Maximum number of lines to read (default: 2000)",
 					},
 				},
 				Required: []string{"path"},
@@ -86,7 +76,7 @@ func GetAllTools() []ToolInfo {
 		},
 		{
 			Name:        "write_file",
-			Description: "Write content to a file",
+			Description: "Create a file, or completely replace an existing one. To change part of an existing file use search_and_replace instead.",
 			Parameters: api.FunctionParameters{
 				Type: "object",
 				Properties: map[string]api.FunctionProperty{
@@ -105,7 +95,7 @@ func GetAllTools() []ToolInfo {
 		},
 		{
 			Name:        "search_and_replace",
-			Description: "Replace all occurrences of a string in a file",
+			Description: "Edit a file by replacing an exact piece of text. The search text must match the file exactly, including indentation, and must be unique in the file unless replace_all is set. Read the file first. Preferred way to edit existing files.",
 			Parameters: api.FunctionParameters{
 				Type: "object",
 				Properties: map[string]api.FunctionProperty{
@@ -115,11 +105,15 @@ func GetAllTools() []ToolInfo {
 					},
 					"search": {
 						Type:        "string",
-						Description: "The literal string to search for",
+						Description: "The exact text to replace, without line number prefixes",
 					},
 					"replace": {
 						Type:        "string",
-						Description: "The replacement string",
+						Description: "The replacement text",
+					},
+					"replace_all": {
+						Type:        "boolean",
+						Description: "Replace every occurrence instead of requiring a unique match (default: false)",
 					},
 				},
 				Required: []string{"path", "search", "replace"},
@@ -128,7 +122,7 @@ func GetAllTools() []ToolInfo {
 		},
 		{
 			Name:        "replace_range",
-			Description: "Replace a 1-based inclusive line range in a file",
+			Description: "Replace a 1-based inclusive line range in a file. Line numbers shift after every edit, so read the file again before the next replace_range.",
 			Parameters: api.FunctionParameters{
 				Type: "object",
 				Properties: map[string]api.FunctionProperty{
@@ -155,7 +149,7 @@ func GetAllTools() []ToolInfo {
 		},
 		{
 			Name:        "execute_command",
-			Description: "Execute a shell command",
+			Description: "Run a shell command with sh -c and return its combined output and exit status. Each call is a new shell: the directory and variables do not carry over. The command has no terminal and no input, so use non-interactive flags. Do not start servers in the foreground.",
 			Parameters: api.FunctionParameters{
 				Type: "object",
 				Properties: map[string]api.FunctionProperty{
@@ -169,12 +163,70 @@ func GetAllTools() []ToolInfo {
 					},
 					"sandbox_mode": {
 						Type:        "string",
-						Description: "Sandbox mode override for this command: 'auto' (default) or 'off'",
+						Description: "'auto' (default) or 'off'. 'off' runs without the sandbox and always asks the user; use it only when the sandbox is what makes a necessary command fail",
+					},
+					"timeout_seconds": {
+						Type:        "integer",
+						Description: "Stop the command after this many seconds (default and maximum: the configured command_timeout)",
 					},
 				},
 				Required: []string{"command"},
 			},
-			callback: ExecuteCommand,
+			ctxCallback: ExecuteCommand,
+		},
+		{
+			Name:        "find_files",
+			Description: "Find files by glob pattern, e.g. '**/*_test.go', 'src/**/*.{ts,tsx}' or 'Makefile'. A pattern without a slash matches file names in any directory. Files ignored by git are skipped.",
+			Parameters: api.FunctionParameters{
+				Type: "object",
+				Properties: map[string]api.FunctionProperty{
+					"pattern": {
+						Type:        "string",
+						Description: "Glob pattern, matched against the path relative to the searched directory",
+					},
+					"path": {
+						Type:        "string",
+						Description: "Directory to search (default: current directory)",
+					},
+				},
+				Required: []string{"pattern"},
+			},
+			ctxCallback: FindFiles,
+		},
+		{
+			Name:        "grep_files",
+			Description: "Search file contents with a regular expression (RE2 syntax). Returns path:line:text. Files ignored by git are skipped. Prefer this over running grep.",
+			Parameters: api.FunctionParameters{
+				Type: "object",
+				Properties: map[string]api.FunctionProperty{
+					"pattern": {
+						Type:        "string",
+						Description: "Regular expression, matched line by line",
+					},
+					"path": {
+						Type:        "string",
+						Description: "File or directory to search (default: current directory)",
+					},
+					"glob": {
+						Type:        "string",
+						Description: "Only search files matching this glob, e.g. '*.go'",
+					},
+					"ignore_case": {
+						Type:        "boolean",
+						Description: "Case-insensitive search (default: false)",
+					},
+					"context": {
+						Type:        "integer",
+						Description: "Lines of context around each match, 0-10 (default: 0)",
+					},
+					"limit": {
+						Type:        "integer",
+						Description: "Maximum number of matches (default: 100)",
+					},
+				},
+				Required: []string{"pattern"},
+			},
+			ctxCallback: GrepFiles,
 		},
 		{
 			Name:        "list_directory",
@@ -192,23 +244,8 @@ func GetAllTools() []ToolInfo {
 			callback: ListDirectory,
 		},
 		{
-			Name:        "list_tools",
-			Description: "List all available tools and their descriptions",
-			Parameters: api.FunctionParameters{
-				Type: "object",
-				Properties: map[string]api.FunctionProperty{
-					"format": {
-						Type:        "string",
-						Description: "Output format: 'text' (default) or 'json'",
-					},
-				},
-				Required: []string{},
-			},
-			callback: ListTools,
-		},
-		{
 			Name:        "spawn_subagent",
-			Description: "Spawn a subagent with an initial prompt",
+			Description: "Start a subagent that works in the background with its own context window. It can read and search files but cannot edit them, and it knows nothing about this conversation, so the prompt must contain everything it needs. Use it for broad research whose details you do not need, then call wait_subagent for its report.",
 			Parameters: api.FunctionParameters{
 				Type: "object",
 				Properties: map[string]api.FunctionProperty{
@@ -252,12 +289,12 @@ func GetAllTools() []ToolInfo {
 					},
 					"timeout_seconds": {
 						Type:        "integer",
-						Description: "How many seconds to wait (default: 30)",
+						Description: "How many seconds to wait (default: 120)",
 					},
 				},
 				Required: []string{"id"},
 			},
-			callback: WaitSubagent,
+			ctxCallback: WaitSubagent,
 		},
 		{
 			Name:        "list_subagents",
@@ -320,7 +357,7 @@ func GetAllTools() []ToolInfo {
 				},
 				Required: []string{"url"},
 			},
-			callback: FetchURL,
+			ctxCallback: FetchURL,
 		},
 		{
 			Name:        "memory_write",

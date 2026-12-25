@@ -1,6 +1,7 @@
 package context
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -224,5 +225,89 @@ func TestBuildCompacted_NoScratchpadWhenEmpty(t *testing.T) {
 		if strings.Contains(m.Content, "scratchpad") {
 			t.Fatal("empty scratchpad should not inject a message")
 		}
+	}
+}
+
+// longToolLoop is one user request followed by many tool round trips.
+func longToolLoop(rounds int) []api.Message {
+	msgs := []api.Message{
+		{Role: "system", Content: "system prompt"},
+		{Role: "user", Content: "please fix the bug"},
+	}
+	for i := 0; i < rounds; i++ {
+		id := fmt.Sprintf("c%d", i)
+		msgs = append(msgs,
+			api.Message{Role: "assistant", ToolCalls: []api.ToolCall{{ID: id}}},
+			api.Message{Role: "tool", ToolCallID: id, Content: "result " + id})
+	}
+	return msgs
+}
+
+func TestBuildCompacted_LongToolLoopKeepsRequestAndRecentWork(t *testing.T) {
+	t.Parallel()
+	mgr := NewManager(&config.ContextConfig{MaxTokens: 10000})
+	msgs := longToolLoop(40)
+
+	got := mgr.BuildCompacted("summary", msgs, "")
+
+	if got[2].Role != "user" || got[2].Content != "please fix the bug" {
+		t.Fatalf("user request lost: %+v", got[2])
+	}
+	if last := got[len(got)-1]; last.Content != "result c39" {
+		t.Fatalf("recent tool results lost, last message: %+v", last)
+	}
+	if got[3].Role != "assistant" {
+		t.Fatalf("recent window must not start with a tool result: %+v", got[3])
+	}
+}
+
+func TestBuildCompacted_DoesNotDuplicateSystemPrompt(t *testing.T) {
+	t.Parallel()
+	mgr := NewManager(&config.ContextConfig{MaxTokens: 10000})
+	n := 0
+	for _, m := range mgr.BuildCompacted("summary", longToolLoop(2), "") {
+		if m.Content == "system prompt" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("system prompt appears %d times, want 1", n)
+	}
+}
+
+func TestBuildCompacted_BoundsRecentWindowBySize(t *testing.T) {
+	t.Parallel()
+	mgr := NewManager(&config.ContextConfig{MaxTokens: 1000})
+	msgs := longToolLoop(10)
+	for i := range msgs {
+		if msgs[i].Role == "tool" {
+			msgs[i].Content = strings.Repeat("x", 800) // 200 tokens
+		}
+	}
+	if used := mgr.GetTokenUsage(mgr.BuildCompacted("summary", msgs, "")); used > 500 {
+		t.Fatalf("compacted conversation still uses %d of 1000 tokens", used)
+	}
+}
+
+func TestGetTokenUsage_CountsJapaneseDensely(t *testing.T) {
+	t.Parallel()
+	mgr := NewManager(&config.ContextConfig{MaxTokens: 1000})
+	if got := mgr.GetTokenUsage([]api.Message{{Content: strings.Repeat("漢", 100)}}); got != 100 {
+		t.Fatalf("got %d tokens, want 100", got)
+	}
+}
+
+func TestToolDefinitionsCountTowardsTheContext(t *testing.T) {
+	mgr := NewManager(&config.ContextConfig{MaxTokens: 1000, AutoCompact: true})
+	msgs := []api.Message{api.NewUserMessage(strings.Repeat("a", 2000))} // 500 tokens
+	if got := mgr.CompactionLevel(msgs); got != CompactionNone {
+		t.Fatalf("level = %v without tools", got)
+	}
+	mgr.SetTools([]api.Tool{{Function: api.FunctionDef{Description: strings.Repeat("a", 100000)}}})
+	if got := mgr.CompactionLevel(msgs); got != CompactionSummarize {
+		t.Fatalf("level = %v with tools", got)
+	}
+	if got := mgr.CompactionLevel(nil); got != CompactionNone {
+		t.Fatal("tool definitions alone must not trigger compaction")
 	}
 }

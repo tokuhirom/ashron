@@ -47,15 +47,17 @@ go test ./internal/api/ -run TestIntegration -v -timeout 10m
 - OpenAI-compatible API via `internal/api` package
 - Tools defined in `internal/tools/tool_info.go`
 - When adding a new tool, also add its TUI summary in `toolCallSummaryLines()` in `internal/tui/stream_simple.go`
-- Read-only tool subset in `internal/tools/tool_selection.go`
+- Approval rules (including which tools are harmless or edit files) in `internal/agent/policy.go`
 - Config in YAML: `~/.config/ashron/ashron.yaml`
 
 ## Key Architecture
 
-- `internal/api/` — API client, types, streaming
-- `internal/tui/` — Bubble Tea TUI (simple_app.go, stream_simple.go)
+- `internal/agent/` — Agent loop, approval policy, system prompt. Shared by the TUI, `-p`, ACP and subagents; put agent behaviour here, not in a front end
+- `internal/api/` — API client (chat completions and Responses API), history normalization, streaming
+- `internal/tui/` — Bubble Tea TUI (simple_app.go, stream_simple.go). Only `Update` may touch the model; commands work on copies and report back with a message carrying the `run` they belong to
+- `internal/acp/` — ACP server
 - `internal/tools/` — Tool definitions and execution
 - `internal/context/` — Context management with staged compaction
 - `internal/config/` — YAML config loading
 - `internal/subagent/` — Subagent spawning
-- `internal/mcp/` — MCP client support
+- `internal/mcp/` — MCP client (official Go SDK); its tools are named `mcp__<server>__<tool>`

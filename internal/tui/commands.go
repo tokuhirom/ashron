@@ -49,9 +49,6 @@ func NewCommandRegistry() *CommandRegistry {
 				Name:        "/compact",
 				Description: "Compact conversation context using LLM summarization",
 				Body: func(cr *CommandRegistry, m *SimpleModel, args []string) tea.Cmd {
-					m.AddDisplayContent(lipgloss.NewStyle().
-						Foreground(lipgloss.Color("#626262")).
-						Render("Compacting context..."), "")
 					return m.CompactContext()
 				},
 			},
@@ -64,7 +61,7 @@ func NewCommandRegistry() *CommandRegistry {
 			},
 			"/init": {
 				Name:        "/init",
-				Description: "Generate AGENTS.md from current directory",
+				Description: "Let the model write AGENTS.md for this project",
 				Body: func(cr *CommandRegistry, m *SimpleModel, args []string) tea.Cmd {
 					return m.InitProject()
 				},
@@ -111,6 +108,13 @@ func NewCommandRegistry() *CommandRegistry {
 				Description: "List tools and approval policy",
 				Body: func(cr *CommandRegistry, m *SimpleModel, args []string) tea.Cmd {
 					return m.RenderTools()
+				},
+			},
+			"/mcp": {
+				Name:        "/mcp",
+				Description: "Show MCP servers and their tools. Usage: /mcp [reconnect]",
+				Body: func(cr *CommandRegistry, m *SimpleModel, args []string) tea.Cmd {
+					return m.RenderMCP(args)
 				},
 			},
 			"/skills": {
@@ -199,11 +203,12 @@ func cmdHelp(cr *CommandRegistry, m *SimpleModel) tea.Cmd {
 	sb.WriteString(`
 Keyboard Shortcuts:
   Ctrl+J     - Insert new line
-  Shift+Tab  - Toggle Default/Plan mode
+  Shift+Tab  - Cycle Default / Accept edits / Plan mode
+  PgUp/PgDn  - Scroll
   Enter      - Send message
   Ctrl+C     - Cancel current operation or exit
   Ctrl+L     - Clear screen
-  y/n        - Approve/Cancel tool execution (when prompted)
+  y/s/n/d    - Approve once / for this session / reject / show details (when asked)
 
 Shell:
   !<command> - Run a shell command directly (e.g. !ls, !git status)`)

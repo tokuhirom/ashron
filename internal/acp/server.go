@@ -4,16 +4,22 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
-	"regexp"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
+	"github.com/tokuhirom/ashron/internal/agent"
 	"github.com/tokuhirom/ashron/internal/api"
 	"github.com/tokuhirom/ashron/internal/config"
+	"github.com/tokuhirom/ashron/internal/mcp"
+	"github.com/tokuhirom/ashron/internal/skills"
 	"github.com/tokuhirom/ashron/internal/tools"
 )
 
@@ -22,8 +28,12 @@ const protocolVersion = 1
 type session struct {
 	id       string
 	cwd      string
+	agent    *agent.Agent
+	mcp      *mcp.Manager
 	messages []api.Message
-	cancel   context.CancelFunc
+
+	// cancel stops the prompt in progress; guarded by Server.mu.
+	cancel context.CancelFunc
 }
 
 type pendingCall struct {
@@ -35,8 +45,12 @@ type pendingCall struct {
 type Server struct {
 	cfg       *config.Config
 	apiClient *api.Client
-	toolExec  *tools.Executor
+	ctxCfg    *config.ContextConfig
 	version   string
+
+	// promptMu runs one prompt at a time, because tools use the working
+	// directory of the process.
+	promptMu sync.Mutex
 
 	mu       sync.Mutex
 	sessions map[string]*session
@@ -51,17 +65,12 @@ type Server struct {
 	nextReqID     atomic.Int64
 }
 
-// NewServer creates a new ACP server. Tools run in yolo mode (auto-approve all);
-// dangerous tools are gated via session/request_permission sent to the client.
-func NewServer(cfg *config.Config, apiClient *api.Client, version string) *Server {
-	// ACP server approves tools itself via session/request_permission;
-	// set Yolo so the executor never blocks waiting for TUI approval.
-	toolsCfg := cfg.Tools
-	toolsCfg.Yolo = true
+// NewServer creates a new ACP server.
+func NewServer(cfg *config.Config, apiClient *api.Client, ctxCfg *config.ContextConfig, version string) *Server {
 	return &Server{
 		cfg:       cfg,
 		apiClient: apiClient,
-		toolExec:  tools.NewExecutor(&toolsCfg, tools.NewResultStore()),
+		ctxCfg:    ctxCfg,
 		version:   version,
 		sessions:  make(map[string]*session),
 		encoder:   json.NewEncoder(os.Stdout),
@@ -71,8 +80,9 @@ func NewServer(cfg *config.Config, apiClient *api.Client, version string) *Serve
 
 // Run reads newline-delimited JSON-RPC messages from stdin until EOF.
 func (s *Server) Run() error {
+	defer s.close()
 	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 4*1024*1024), 4*1024*1024)
+	scanner.Buffer(make([]byte, 64*1024), 64*1024*1024)
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -82,6 +92,19 @@ func (s *Server) Run() error {
 		s.handleLine(line)
 	}
 	return scanner.Err()
+}
+
+// close stops everything that was started for the sessions.
+func (s *Server) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, sess := range s.sessions {
+		if sess.cancel != nil {
+			sess.cancel()
+		}
+		sess.mcp.Close()
+	}
+	tools.CancelAllRunningSubagents()
 }
 
 func (s *Server) handleLine(line string) {
@@ -163,9 +186,8 @@ func (s *Server) handleNotification(req Request) {
 			return
 		}
 		s.mu.Lock()
-		sess, ok := s.sessions[params.SessionID]
-		s.mu.Unlock()
-		if ok && sess.cancel != nil {
+		defer s.mu.Unlock()
+		if sess, ok := s.sessions[params.SessionID]; ok && sess.cancel != nil {
 			sess.cancel()
 		}
 	}
@@ -200,7 +222,7 @@ func (s *Server) handleSessionNew(req Request) {
 	id := fmt.Sprintf("sess_%d", s.nextSessionID.Add(1))
 
 	s.mu.Lock()
-	s.sessions[id] = &session{id: id, cwd: cwd}
+	s.sessions[id] = s.newSession(id, cwd, params.MCPServers)
 	s.mu.Unlock()
 
 	s.sendResult(req.ID, SessionNewResult{SessionID: id})
@@ -222,208 +244,194 @@ func (s *Server) handleSessionPrompt(req Request) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	s.mu.Lock()
+	if sess.cancel != nil {
+		s.mu.Unlock()
+		s.sendError(req.ID, -32600, "a prompt is already running in this session")
+		return
+	}
 	sess.cancel = cancel
 	s.mu.Unlock()
-	defer cancel()
+	defer func() {
+		s.mu.Lock()
+		sess.cancel = nil
+		s.mu.Unlock()
+	}()
 
-	// Switch to the session's working directory.
-	if sess.cwd != "" {
-		if err := os.Chdir(sess.cwd); err != nil {
-			slog.Warn("ACP: failed to chdir", "cwd", sess.cwd, "error", err)
-		}
+	s.promptMu.Lock()
+	defer s.promptMu.Unlock()
+
+	if err := os.Chdir(sess.cwd); err != nil {
+		s.sendError(req.ID, -32602, "cannot use the session directory: "+err.Error())
+		return
+	}
+	tools.ConfigureScratchpad(sess.agent.Scratchpad)
+	tools.ConfigureSubagentRuntime(sess.agent.SubagentRunner(&s.cfg.Tools))
+	if len(sess.messages) == 0 {
+		sess.messages = []api.Message{api.NewSystemMessage(agent.SystemPrompt(&s.cfg.Tools, skills.Discover()))}
 	}
 
-	sess.messages = append(sess.messages, api.NewUserMessage(params.Prompt))
-	builtinTools := tools.SelectBuiltinTools(params.Prompt)
-
-	// Agentic loop: stream → execute tools → stream again until no tool calls.
-	for {
-		if ctx.Err() != nil {
-			s.sendResult(req.ID, SessionPromptResult{StopReason: "cancelled"})
-			return
-		}
-
-		stream, err := s.apiClient.StreamChatCompletionWithTools(ctx, sess.messages, builtinTools)
-		if err != nil {
-			if ctx.Err() != nil {
-				s.sendResult(req.ID, SessionPromptResult{StopReason: "cancelled"})
-				return
+	truncated := false
+	announced := map[string]bool{}
+	messages, err := sess.agent.Run(ctx, append(sess.messages, api.NewUserMessage(promptText(params.Prompt))), agent.Events{
+		Text: func(text string) { s.sendText(sess.id, text) },
+		// Text that was already sent cannot be taken back.
+		TextReset:  func() { s.sendText(sess.id, "\n\n") },
+		Notice:     func(text string) { s.sendText(sess.id, "\n> "+text+"\n\n") },
+		Completion: func(c *api.Completion) { truncated = c.Truncated() },
+		ToolStart: func(tc api.ToolCall) {
+			announced[tc.ID] = true
+			s.sendUpdate(sess.id, describeToolCall(tc, "tool_call", "in_progress"))
+		},
+		ToolEnd: func(tc api.ToolCall, res api.ToolResult) {
+			update := describeToolCall(tc, "tool_call_update", "completed")
+			if res.Error != nil {
+				update.Status = "failed"
 			}
-			s.sendError(req.ID, -32000, "API error: "+err.Error())
-			return
-		}
-
-		var fullContent strings.Builder
-		var toolCalls []api.ToolCall
-		toolCallArgs := make(map[int]*strings.Builder)
-		toolCallsByIndex := make(map[int]*api.ToolCall)
-
-		for event := range stream {
-			if ctx.Err() != nil {
-				s.sendResult(req.ID, SessionPromptResult{StopReason: "cancelled"})
-				return
+			if !announced[tc.ID] { // rejected calls never started
+				update.SessionUpdate = "tool_call"
 			}
-			if event.Error != nil {
-				s.sendError(req.ID, -32000, "stream error: "+event.Error.Error())
-				return
-			}
-			if event.Data == nil || len(event.Data.Choices) == 0 {
-				continue
-			}
+			update.Content = []ToolCallContent{{Type: "content", Content: ContentBlock{
+				Type: "text", Text: tools.FitToolResult(tc.Function.Name, res.Output, 4000),
+			}}}
+			s.sendUpdate(sess.id, update)
+		},
+		Approve: func(ctx context.Context, tc api.ToolCall) (bool, error) {
+			return s.requestPermission(ctx, sess, tc)
+		},
+	})
+	sess.messages = messages
 
-			choice := event.Data.Choices[0]
-
-			if choice.Delta.Content != "" {
-				fullContent.WriteString(choice.Delta.Content)
-				s.sendNotification("session/update", SessionUpdateParams{
-					SessionID: params.SessionID,
-					Update: SessionUpdate{
-						SessionUpdate: "agent_message_chunk",
-						Chunk:         choice.Delta.Content,
-					},
-				})
-			}
-
-			for _, dtc := range choice.Delta.ToolCalls {
-				idx := dtc.Index
-				if dtc.ID != "" {
-					tc := &api.ToolCall{
-						ID:   dtc.ID,
-						Type: dtc.Type,
-						Function: api.FunctionCall{
-							Name:      dtc.Function.Name,
-							Arguments: dtc.Function.Arguments,
-						},
-					}
-					toolCallsByIndex[idx] = tc
-					toolCallArgs[idx] = &strings.Builder{}
-				} else if dtc.Function.Arguments != "" {
-					if _, exists := toolCallsByIndex[idx]; exists {
-						toolCallArgs[idx].WriteString(dtc.Function.Arguments)
-					}
-				}
-			}
-
-			if choice.FinishReason == "stop" || choice.FinishReason == "tool_calls" {
-				for idx, tc := range toolCallsByIndex {
-					if toolCallArgs[idx] != nil && toolCallArgs[idx].Len() > 0 {
-						tc.Function.Arguments = toolCallArgs[idx].String()
-					}
-					if tc.Function.Arguments == "" {
-						tc.Function.Arguments = "{}"
-					}
-					toolCalls = append(toolCalls, *tc)
-				}
-				sess.messages = append(sess.messages, api.Message{
-					Role:      "assistant",
-					Content:   fullContent.String(),
-					ToolCalls: toolCalls,
-				})
-				break
-			}
-		}
-
-		if len(toolCalls) == 0 {
-			break
-		}
-
-		// Execute tools one by one.
-		for _, tc := range toolCalls {
-			if ctx.Err() != nil {
-				s.sendResult(req.ID, SessionPromptResult{StopReason: "cancelled"})
-				return
-			}
-
-			// Ask the client for permission if the tool is not auto-approved.
-			if !s.isAutoApproved(tc) {
-				approved, err := s.requestPermission(ctx, params.SessionID, tc)
-				if err != nil || !approved {
-					slog.Info("ACP: tool denied or permission error",
-						"tool", tc.Function.Name, "error", err)
-					sess.messages = append(sess.messages,
-						api.NewToolMessage(tc.ID, "Tool execution was denied by the user."))
-					s.sendNotification("session/update", SessionUpdateParams{
-						SessionID: params.SessionID,
-						Update: SessionUpdate{
-							SessionUpdate: "tool_call_update",
-							ToolCallID:    tc.ID,
-							Status:        "failed",
-						},
-					})
-					continue
-				}
-			}
-
-			s.sendNotification("session/update", SessionUpdateParams{
-				SessionID: params.SessionID,
-				Update: SessionUpdate{
-					SessionUpdate: "tool_call",
-					ToolCallID:    tc.ID,
-					Title:         tc.Function.Name,
-					Status:        "in_progress",
-				},
-			})
-
-			result := s.toolExec.Execute(tc)
-			historyOutput := tools.CompactToolResultForHistory(tc.Function.Name, result.Output)
-			sess.messages = append(sess.messages, api.NewToolMessage(tc.ID, historyOutput))
-
-			status := "completed"
-			if result.Error != nil {
-				status = "failed"
-			}
-
-			s.sendNotification("session/update", SessionUpdateParams{
-				SessionID: params.SessionID,
-				Update: SessionUpdate{
-					SessionUpdate: "tool_call_update",
-					ToolCallID:    tc.ID,
-					Status:        status,
-				},
-			})
-		}
+	switch {
+	case ctx.Err() != nil:
+		s.sendResult(req.ID, SessionPromptResult{StopReason: "cancelled"})
+	case errors.Is(err, agent.ErrMaxTurns):
+		s.sendResult(req.ID, SessionPromptResult{StopReason: "max_turn_requests"})
+	case err != nil:
+		s.sendError(req.ID, -32000, err.Error())
+	case truncated:
+		s.sendResult(req.ID, SessionPromptResult{StopReason: "max_tokens"})
+	default:
+		s.sendResult(req.ID, SessionPromptResult{StopReason: "end_turn"})
 	}
-
-	s.sendResult(req.ID, SessionPromptResult{StopReason: "completed"})
 }
 
-// isAutoApproved returns true if a tool call should be executed without prompting the user.
-func (s *Server) isAutoApproved(tc api.ToolCall) bool {
-	if s.cfg.Tools.Yolo {
-		return true
+func (s *Server) newSession(id, cwd string, servers []MCPServer) *session {
+	configs := maps.Clone(s.cfg.MCPServers)
+	if configs == nil {
+		configs = map[string]config.MCPServerConfig{}
 	}
-	for _, name := range s.cfg.Tools.AutoApproveTools {
-		if name == tc.Function.Name {
-			return true
+	for _, srv := range servers {
+		if srv.Type == "sse" {
+			slog.Warn("ACP: ignoring MCP server with unsupported SSE transport", "server", srv.Name)
+			continue
+		}
+		configs[srv.Name] = config.MCPServerConfig{
+			Command:     srv.Command,
+			Args:        srv.Args,
+			Env:         toMap(srv.Env),
+			URL:         srv.URL,
+			Headers:     toMap(srv.Headers),
+			WorkingDir:  cwd,
+			CallTimeout: 2 * time.Minute,
 		}
 	}
-	if tc.Function.Name == "execute_command" {
-		var args tools.ExecuteCommandArgs
-		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
-			return false
-		}
-		if strings.EqualFold(tools.EffectiveSandboxMode(&s.cfg.Tools, args), "off") {
-			return false
-		}
-		for _, cmd := range s.cfg.Tools.AutoApproveCommands {
-			if strings.HasPrefix(cmd, "/") && strings.HasSuffix(cmd, "/") {
-				pattern := strings.TrimPrefix(strings.TrimSuffix(cmd, "/"), "/")
-				matched, err := regexp.MatchString(pattern, args.Command)
-				if err == nil && matched {
-					return true
-				}
-			} else if cmd == args.Command {
-				return true
+	manager := mcp.NewManager(configs, s.version)
+	exec := tools.NewExecutor(&s.cfg.Tools, tools.NewResultStore(), manager)
+	return &session{
+		id:    id,
+		cwd:   cwd,
+		mcp:   manager,
+		agent: agent.New(s.apiClient, s.ctxCfg, exec, agent.NewPolicy(&s.cfg.Tools, cwd), tools.NewScratchpad()),
+	}
+}
+
+func toMap(pairs []NameValue) map[string]string {
+	out := make(map[string]string, len(pairs))
+	for _, p := range pairs {
+		out[p.Name] = p.Value
+	}
+	return out
+}
+
+// promptText flattens the content blocks of a prompt.
+func promptText(blocks []ContentBlock) string {
+	var parts []string
+	for _, b := range blocks {
+		switch b.Type {
+		case "text":
+			parts = append(parts, b.Text)
+		case "resource_link":
+			parts = append(parts, "@"+strings.TrimPrefix(b.URI, "file://"))
+		case "resource":
+			if b.Resource != nil {
+				parts = append(parts, fmt.Sprintf("<file path=%q>\n%s\n</file>", strings.TrimPrefix(b.Resource.URI, "file://"), b.Resource.Text))
 			}
 		}
 	}
-	return false
+	return strings.Join(parts, "\n")
+}
+
+func (s *Server) sendText(sessionID, text string) {
+	s.sendUpdate(sessionID, MessageChunk{SessionUpdate: "agent_message_chunk", Content: ContentBlock{Type: "text", Text: text}})
+}
+
+func (s *Server) sendUpdate(sessionID string, update any) {
+	s.sendNotification("session/update", SessionUpdateParams{SessionID: sessionID, Update: update})
+}
+
+// describeToolCall builds what the editor shows about a tool call.
+func describeToolCall(tc api.ToolCall, update, status string) ToolCallUpdate {
+	out := ToolCallUpdate{
+		SessionUpdate: update,
+		ToolCallID:    tc.ID,
+		Title:         tc.Function.Name,
+		Kind:          "other",
+		Status:        status,
+	}
+	if json.Valid([]byte(tc.Function.Arguments)) {
+		out.RawInput = json.RawMessage(tc.Function.Arguments)
+	}
+	var args struct {
+		Path    string `json:"path"`
+		Command string `json:"command"`
+		Pattern string `json:"pattern"`
+		URL     string `json:"url"`
+	}
+	_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+	switch name := tc.Function.Name; name {
+	case "read_file", "list_directory", "read_skill", "get_diagnostics":
+		out.Kind = "read"
+	case "find_files", "grep_files":
+		out.Kind = "search"
+		out.Title += " " + args.Pattern
+	case "execute_command":
+		out.Kind = "execute"
+		out.Title = args.Command
+	case "fetch_url":
+		out.Kind = "fetch"
+		out.Title += " " + args.URL
+	default:
+		if agent.IsEditTool(name) {
+			out.Kind = "edit"
+			if diff := tools.PreviewEdit(tc); diff != "" && status == "pending" {
+				out.Content = []ToolCallContent{{Type: "content", Content: ContentBlock{Type: "text", Text: "```diff\n" + diff + "\n```"}}}
+			}
+		}
+	}
+	if args.Path != "" {
+		out.Title += " " + args.Path
+		if abs, err := filepath.Abs(args.Path); err == nil {
+			out.Locations = []ToolCallLocation{{Path: abs}}
+		}
+	}
+	return out
 }
 
 // requestPermission sends a session/request_permission call to the client and
 // waits for the response. Returns (true, nil) if approved.
-func (s *Server) requestPermission(ctx context.Context, sessionID string, tc api.ToolCall) (bool, error) {
+func (s *Server) requestPermission(ctx context.Context, sess *session, tc api.ToolCall) (bool, error) {
 	id := s.nextReqID.Add(1)
 
 	call := &pendingCall{
@@ -435,27 +443,17 @@ func (s *Server) requestPermission(ctx context.Context, sessionID string, tc api
 	s.pending[id] = call
 	s.pendingMu.Unlock()
 
-	description := tc.Function.Name
-	if tc.Function.Arguments != "" && tc.Function.Arguments != "{}" {
-		if len(tc.Function.Arguments) < 200 {
-			description = tc.Function.Name + " " + tc.Function.Arguments
-		}
-	}
-
 	req := OutgoingRequest{
 		JSONRPC: "2.0",
 		ID:      id,
 		Method:  "session/request_permission",
 		Params: RequestPermissionParams{
-			SessionID: sessionID,
-			ToolCall: PermissionToolCall{
-				ToolCallID:  tc.ID,
-				Title:       tc.Function.Name,
-				Description: description,
-			},
+			SessionID: sess.id,
+			ToolCall:  describeToolCall(tc, "", "pending"),
 			Options: []PermissionOption{
-				{ID: "approve", Title: "Approve"},
-				{ID: "deny", Title: "Deny"},
+				{OptionID: "allow", Name: "Allow", Kind: "allow_once"},
+				{OptionID: "allow_session", Name: "Allow for this session", Kind: "allow_always"},
+				{OptionID: "reject", Name: "Reject", Kind: "reject_once"},
 			},
 		},
 	}
@@ -479,18 +477,27 @@ func (s *Server) requestPermission(ctx context.Context, sessionID string, tc api
 	case rpcErr := <-call.errCh:
 		return false, fmt.Errorf("permission error %d: %s", rpcErr.Code, rpcErr.Message)
 	case result := <-call.resultCh:
-		var outcome struct {
-			Outcome  string `json:"outcome"`
-			OptionID string `json:"optionId"`
-		}
-		if err := json.Unmarshal(result, &outcome); err != nil {
+		var res RequestPermissionResult
+		if err := json.Unmarshal(result, &res); err != nil {
 			return false, fmt.Errorf("parse permission response: %w", err)
 		}
-		return outcome.Outcome == "selected" && outcome.OptionID == "approve", nil
+		if res.Outcome.Outcome != "selected" {
+			return false, nil
+		}
+		switch res.Outcome.OptionID {
+		case "allow":
+			return true, nil
+		case "allow_session":
+			if sess.agent.Policy.AllowForSession(tc) == "" && agent.IsEditTool(tc.Function.Name) {
+				sess.agent.Policy.SetMode(agent.ModeAutoEdit)
+			}
+			return true, nil
+		}
+		return false, nil
 	}
 }
 
-func (s *Server) sendResult(id *int64, result interface{}) {
+func (s *Server) sendResult(id json.RawMessage, result interface{}) {
 	resp := Response{
 		JSONRPC: "2.0",
 		ID:      id,
@@ -503,7 +510,7 @@ func (s *Server) sendResult(id *int64, result interface{}) {
 	}
 }
 
-func (s *Server) sendError(id *int64, code int, message string) {
+func (s *Server) sendError(id json.RawMessage, code int, message string) {
 	resp := Response{
 		JSONRPC: "2.0",
 		ID:      id,

@@ -4,10 +4,20 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
+)
+
+const (
+	// ProviderTypeOpenAICompat speaks the chat-completions API (the default).
+	ProviderTypeOpenAICompat = "openai-compat"
+	// ProviderTypeOpenAIResponses speaks the OpenAI Responses API, which recent
+	// OpenAI models require for function tools.
+	ProviderTypeOpenAIResponses = "openai-responses"
 )
 
 type Config struct {
@@ -45,7 +55,9 @@ type ModelConfig struct {
 	Seed              *int
 	ParallelToolCalls *bool
 	ReasoningEffort   string
-	Context           *ContextConfig
+	// MaxOutputTokens limits one response. 0 leaves it to the provider.
+	MaxOutputTokens int
+	Context         *ContextConfig
 }
 
 type ToolsConfig struct {
@@ -59,14 +71,19 @@ type ToolsConfig struct {
 }
 
 type ContextConfig struct {
-	MaxMessages     int
+	MaxMessages int
+	// MaxTokens is the size of the context window to use, in tokens.
 	MaxTokens       int
 	CompactionRatio float32
 	AutoCompact     bool
 }
 
+// MCPServerConfig describes one MCP server: either Command (stdio) or URL
+// (streamable HTTP) is set.
 type MCPServerConfig struct {
 	Command        string
+	URL            string
+	Headers        map[string]string
 	Args           []string
 	Env            map[string]string
 	WorkingDir     string
@@ -110,6 +127,7 @@ type rawModelConfig struct {
 	Seed              *int                      `yaml:"seed"`
 	ParallelToolCalls *bool                     `yaml:"parallel_tool_calls"`
 	ReasoningEffort   string                    `yaml:"reasoning_effort"`
+	MaxOutputTokens   int                       `yaml:"max_output_tokens"`
 	Context           *rawContextOverrideConfig `yaml:"context"`
 }
 
@@ -137,6 +155,8 @@ type rawContextOverrideConfig struct {
 
 type rawMCPServerConfig struct {
 	Command        string            `yaml:"command"`
+	URL            string            `yaml:"url"`
+	Headers        map[string]string `yaml:"headers"`
 	Args           []string          `yaml:"args"`
 	Env            map[string]string `yaml:"env"`
 	WorkingDir     string            `yaml:"working_dir"`
@@ -153,9 +173,14 @@ func Load() (*Config, error) {
 			if err := createDefaultConfig(cfgPath); err != nil {
 				return nil, fmt.Errorf("failed to create default config: %w", err)
 			}
-			return nil, fmt.Errorf("config file not found. Created default config at %s. Please set your API key and run again", cfgPath)
+			if os.Getenv("OPENAI_API_KEY") == "" {
+				return nil, fmt.Errorf("created a default config at %s. Set OPENAI_API_KEY (or configure another provider there) and run again", cfgPath)
+			}
+			data, err = os.ReadFile(cfgPath)
 		}
-		return nil, fmt.Errorf("failed to read config file '%s': %w", cfgPath, err)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read config file '%s': %w", cfgPath, err)
+		}
 	}
 
 	var raw rawConfig
@@ -165,11 +190,14 @@ func Load() (*Config, error) {
 
 	applyDefaults(&raw)
 
-	// Apply OPENAI_API_KEY env var to openai provider if api_key is unset.
+	// OPENAI_API_KEY only ever goes to OpenAI: sending it to whichever provider
+	// happens to be active would leak it to third parties.
 	if apiKey := os.Getenv("OPENAI_API_KEY"); apiKey != "" {
-		if prov, ok := raw.Providers["openai"]; ok && prov.APIKey == "" {
-			prov.APIKey = apiKey
-			raw.Providers["openai"] = prov
+		for name, prov := range raw.Providers {
+			if prov.APIKey == "" && (name == "openai" || strings.HasPrefix(prov.BaseURL, "https://api.openai.com/")) {
+				prov.APIKey = apiKey
+				raw.Providers[name] = prov
+			}
 		}
 	}
 
@@ -192,15 +220,39 @@ func xdgConfigDir() string {
 	return filepath.Join(home, ".config")
 }
 
+// envRefPattern matches ${NAME}. A bare $NAME is left alone, because secrets may
+// legitimately contain a dollar sign.
+var envRefPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+// expandEnv replaces ${NAME} references with environment variables, so that
+// secrets do not have to be written into the config file.
+func expandEnv(s string) string {
+	return envRefPattern.ReplaceAllStringFunc(s, func(ref string) string {
+		return os.Getenv(ref[2 : len(ref)-1])
+	})
+}
+
+func expandEnvMap(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = expandEnv(v)
+	}
+	return out
+}
+
 func applyDefaults(raw *rawConfig) {
 	if raw.Default.Provider == "" {
 		raw.Default.Provider = "openai"
 	}
 	if raw.Default.Model == "" {
-		raw.Default.Model = "gpt4"
+		raw.Default.Model = "gpt-6.2-sol"
+		// Configs written before the default changed may rely on the old name.
+		if _, ok := raw.Providers[raw.Default.Provider].Models["gpt4"]; ok {
+			raw.Default.Model = "gpt4"
+		}
 	}
 	if len(raw.Tools.AutoApproveTools) == 0 {
-		raw.Tools.AutoApproveTools = []string{"read_file", "read_skill", "list_directory", "list_tools", "get_diagnostics", "memory_list"}
+		raw.Tools.AutoApproveTools = []string{"read_file", "read_skill", "list_directory", "get_diagnostics"}
 	}
 	if raw.Tools.MaxOutputSize == 0 {
 		raw.Tools.MaxOutputSize = 50000
@@ -212,13 +264,13 @@ func applyDefaults(raw *rawConfig) {
 		raw.Tools.SandboxMode = "auto"
 	}
 	if raw.DefaultContext.MaxMessages == 0 {
-		raw.DefaultContext.MaxMessages = 50
+		raw.DefaultContext.MaxMessages = 500
 	}
 	if raw.DefaultContext.MaxTokens == 0 {
 		raw.DefaultContext.MaxTokens = 65535
 	}
 	if raw.DefaultContext.CompactionRatio == 0 {
-		raw.DefaultContext.CompactionRatio = 0.5
+		raw.DefaultContext.CompactionRatio = 0.8
 	}
 }
 
@@ -264,6 +316,7 @@ func convertConfig(raw rawConfig) (*Config, error) {
 				Seed:              rm.Seed,
 				ParallelToolCalls: rm.ParallelToolCalls,
 				ReasoningEffort:   rm.ReasoningEffort,
+				MaxOutputTokens:   rm.MaxOutputTokens,
 			}
 			if rm.Context != nil {
 				ctx := mergeContext(defaultContext, rm.Context)
@@ -271,10 +324,15 @@ func convertConfig(raw rawConfig) (*Config, error) {
 			}
 			models[mname] = modelCfg
 		}
+		switch rp.Type {
+		case "", ProviderTypeOpenAICompat, ProviderTypeOpenAIResponses:
+		default:
+			return nil, fmt.Errorf("invalid providers.%s.type %q: use %q or %q", name, rp.Type, ProviderTypeOpenAICompat, ProviderTypeOpenAIResponses)
+		}
 		providers[name] = ProviderConfig{
 			Type:    rp.Type,
 			BaseURL: rp.BaseURL,
-			APIKey:  rp.APIKey,
+			APIKey:  expandEnv(rp.APIKey),
 			Timeout: timeout,
 			Models:  models,
 		}
@@ -300,25 +358,23 @@ func convertConfig(raw rawConfig) (*Config, error) {
 func convertMCPServers(raw map[string]rawMCPServerConfig) (map[string]MCPServerConfig, error) {
 	out := make(map[string]MCPServerConfig, len(raw))
 	for name, cfg := range raw {
-		if strings.TrimSpace(cfg.Command) == "" {
-			return nil, fmt.Errorf("mcp_servers.%s.command is required", name)
+		if (strings.TrimSpace(cfg.Command) == "") == (strings.TrimSpace(cfg.URL) == "") {
+			return nil, fmt.Errorf("mcp_servers.%s: exactly one of command or url is required", name)
 		}
-		startupTimeout, err := parseDuration(cfg.StartupTimeout, 15*time.Second)
+		startupTimeout, err := parseDuration(cfg.StartupTimeout, 30*time.Second)
 		if err != nil {
 			return nil, fmt.Errorf("invalid mcp_servers.%s.startup_timeout: %w", name, err)
 		}
-		callTimeout, err := parseDuration(cfg.CallTimeout, 30*time.Second)
+		callTimeout, err := parseDuration(cfg.CallTimeout, 2*time.Minute)
 		if err != nil {
 			return nil, fmt.Errorf("invalid mcp_servers.%s.call_timeout: %w", name, err)
-		}
-		env := make(map[string]string, len(cfg.Env))
-		for k, v := range cfg.Env {
-			env[k] = v
 		}
 		out[name] = MCPServerConfig{
 			Command:        cfg.Command,
 			Args:           append([]string(nil), cfg.Args...),
-			Env:            env,
+			Env:            expandEnvMap(cfg.Env),
+			URL:            expandEnv(cfg.URL),
+			Headers:        expandEnvMap(cfg.Headers),
 			WorkingDir:     cfg.WorkingDir,
 			StartupTimeout: startupTimeout,
 			CallTimeout:    callTimeout,
@@ -393,7 +449,15 @@ func (c *Config) ActiveContext() (*ContextConfig, error) {
 
 // FindModel searches all providers for a model by name.
 func (c *Config) FindModel(modelName string) (string, *ProviderConfig, *ModelConfig, error) {
-	for provName, prov := range c.Providers {
+	names := make([]string, 0, len(c.Providers))
+	for name := range c.Providers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	// Prefer the active provider when several define the same model name.
+	names = append([]string{c.Default.Provider}, names...)
+	for _, provName := range names {
+		prov := c.Providers[provName]
 		if m, ok := prov.Models[modelName]; ok {
 			p := prov
 			mc := m
@@ -446,46 +510,69 @@ func createDefaultConfig(cfgPath string) error {
 # Active provider and model
 default:
   provider: openai
-  model: gpt4
+  model: gpt-6.2-sol
 
 # Provider definitions
+#   type: openai-responses  OpenAI itself (/v1/responses)
+#   type: openai-compat     any server with an OpenAI-compatible /chat/completions
 providers:
   openai:
-    type: openai-compat
+    type: openai-responses
     base_url: https://api.openai.com/v1
-    # Set your API key here or use OPENAI_API_KEY environment variable
-    # api_key: YOUR_API_KEY_HERE
+    # The OPENAI_API_KEY environment variable is used when api_key is not set.
+    # api_key: ${MY_OPENAI_KEY}
     timeout: 5m
     models:
-      gpt4:
-        model: gpt-4-turbo-preview
-        temperature: 0.7
+      gpt-6.2-sol:
+        model: gpt-6.2-sol
+        context:
+          max_tokens: 200000
+  # local:
+  #   type: openai-compat
+  #   base_url: http://localhost:11434/v1
+  #   models:
+  #     qwen3:
+  #       model: qwen3:1.7b
+  #       context:
+  #         max_tokens: 32768
 
 # Tools Configuration
 tools:
+  # Searching (find_files, grep_files) follows read_file.
   auto_approve_tools:
     - read_file
     - read_skill
     - list_directory
-    - list_tools
+    - get_diagnostics
   auto_approve_commands:
-    - /^git add .*$/
+    - /^git (status|diff|log|show)( .*)?$/
   max_output_size: 50000
   command_timeout: 10m
   sandbox_mode: auto
 
 # Default Context Management
 default_context:
-  max_messages: 50
+  max_messages: 500
+  # Context window to use, in tokens. Match this to your model.
   max_tokens: 65535
-  compaction_ratio: 0.5
+  compaction_ratio: 0.8
   auto_compact: true
+
+# MCP servers. Their tools are offered to the model as mcp__<server>__<tool>.
+# mcp_servers:
+#   filesystem:
+#     command: npx
+#     args: ["-y", "@modelcontextprotocol/server-filesystem", "."]
+#   remote:
+#     url: https://example.com/mcp
+#     headers:
+#       Authorization: Bearer ${EXAMPLE_TOKEN}
 
 # Enable debug logging (writes logs under $XDG_DATA_HOME/ashron/logs)
 debug: false
 `
 
-	if err := os.WriteFile(cfgPath, []byte(defaultConfig), 0644); err != nil {
+	if err := os.WriteFile(cfgPath, []byte(defaultConfig), 0600); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
 

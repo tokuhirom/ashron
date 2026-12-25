@@ -9,10 +9,3 @@ func TestTruncateForLog(t *testing.T) {
 		t.Fatalf("unexpected truncated string: got %q want %q", got, want)
 	}
 }
-
-func TestFirstNonEmpty(t *testing.T) {
-	got := firstNonEmpty("", " ", "x-request-id")
-	if got != "x-request-id" {
-		t.Fatalf("unexpected value: %q", got)
-	}
-}

@@ -1,6 +1,7 @@
 package subagent
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -166,7 +167,17 @@ func newTestManager(t *testing.T, baseURL string) *Manager {
 	model := &config.ModelConfig{Model: "dummy-model", Temperature: 0}
 	ctxCfg := &config.ContextConfig{MaxMessages: 50, MaxTokens: 4096, CompactionRatio: 0.9, AutoCompact: true}
 	client := api.NewClient(provider, model, ctxCfg)
-	return NewManager(client, ctxCfg)
+	return NewManager(func(ctx context.Context, msgs []api.Message, onText func(string)) ([]api.Message, error) {
+		stream, err := client.StreamChatCompletionWithTools(ctx, msgs, nil)
+		if err != nil {
+			return msgs, err
+		}
+		c, err := api.Collect(stream, onText)
+		if err != nil {
+			return msgs, err
+		}
+		return append(msgs, c.Message), nil
+	})
 }
 
 func newSubagentDummyServer(t *testing.T, replyFn func(call int, req api.ChatCompletionRequest) []api.StreamResponse, chunkDelay time.Duration) *httptest.Server {

@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -76,7 +77,17 @@ func setupSubagentTestServer(t *testing.T, replyFn func(call int, req api.ChatCo
 	ctxCfg := &config.ContextConfig{MaxMessages: 50, MaxTokens: 4096, CompactionRatio: 0.9, AutoCompact: true}
 	client := api.NewClient(provider, model, ctxCfg)
 
-	ConfigureSubagentRuntime(client, ctxCfg)
+	ConfigureSubagentRuntime(func(ctx context.Context, msgs []api.Message, onText func(string)) ([]api.Message, error) {
+		stream, err := client.StreamChatCompletionWithTools(ctx, msgs, nil)
+		if err != nil {
+			return msgs, err
+		}
+		c, err := api.Collect(stream, onText)
+		if err != nil {
+			return msgs, err
+		}
+		return append(msgs, c.Message), nil
+	})
 	t.Cleanup(func() {
 		subagentMu.Lock()
 		subagentManager = nil
@@ -120,7 +131,7 @@ func TestSubagentToolsIntegration_SpawnAndWait(t *testing.T) {
 
 	// Wait via tool function
 	waitArgs := fmt.Sprintf(`{"id":"%s","timeout_seconds":5}`, spawnOut.ID)
-	waitResult := WaitSubagent(nil, "tc-2", waitArgs)
+	waitResult := WaitSubagent(t.Context(), nil, "tc-2", waitArgs)
 	if waitResult.Error != nil {
 		t.Fatalf("WaitSubagent error: %v", waitResult.Error)
 	}
@@ -164,7 +175,7 @@ func TestSubagentToolsIntegration_WaitTimeout(t *testing.T) {
 	mustUnmarshal(t, spawnResult.Output, &spawnOut)
 
 	waitArgs := fmt.Sprintf(`{"id":"%s","timeout_seconds":1}`, spawnOut.ID)
-	waitResult := WaitSubagent(nil, "tc-2", waitArgs)
+	waitResult := WaitSubagent(t.Context(), nil, "tc-2", waitArgs)
 	if waitResult.Error != nil {
 		t.Fatalf("WaitSubagent error: %v", waitResult.Error)
 	}
@@ -187,7 +198,7 @@ func TestSubagentToolsIntegration_WaitNotFound(t *testing.T) {
 		return nil
 	}, 0)
 
-	result := WaitSubagent(nil, "tc-1", `{"id":"nonexistent"}`)
+	result := WaitSubagent(t.Context(), nil, "tc-1", `{"id":"nonexistent"}`)
 	if result.Error == nil {
 		t.Fatalf("expected error for nonexistent subagent")
 	}
@@ -199,7 +210,7 @@ func TestSubagentToolsIntegration_WaitInvalidArgs(t *testing.T) {
 		return nil
 	}, 0)
 
-	result := WaitSubagent(nil, "tc-1", `{invalid json}`)
+	result := WaitSubagent(t.Context(), nil, "tc-1", `{invalid json}`)
 	if result.Error == nil {
 		t.Fatalf("expected error for invalid JSON args")
 	}
@@ -217,7 +228,7 @@ func TestSubagentToolsIntegration_NoRuntime(t *testing.T) {
 		subagentMu.Unlock()
 	}()
 
-	result := WaitSubagent(nil, "tc-1", `{"id":"any"}`)
+	result := WaitSubagent(t.Context(), nil, "tc-1", `{"id":"any"}`)
 	if result.Error == nil {
 		t.Fatalf("expected error when runtime not configured")
 	}
@@ -279,7 +290,7 @@ func TestSubagentToolsIntegration_FullLifecycle(t *testing.T) {
 	mustUnmarshal(t, spawnResult.Output, &spawnOut)
 
 	// 2. Wait for completion
-	waitResult := WaitSubagent(nil, "tc-2", fmt.Sprintf(`{"id":"%s","timeout_seconds":5}`, spawnOut.ID))
+	waitResult := WaitSubagent(t.Context(), nil, "tc-2", fmt.Sprintf(`{"id":"%s","timeout_seconds":5}`, spawnOut.ID))
 	if waitResult.Error != nil {
 		t.Fatalf("Wait error: %v", waitResult.Error)
 	}
@@ -319,7 +330,7 @@ func TestSubagentToolsIntegration_FullLifecycle(t *testing.T) {
 	}
 
 	// 6. Wait again
-	waitResult2 := WaitSubagent(nil, "tc-6", fmt.Sprintf(`{"id":"%s","timeout_seconds":5}`, spawnOut.ID))
+	waitResult2 := WaitSubagent(t.Context(), nil, "tc-6", fmt.Sprintf(`{"id":"%s","timeout_seconds":5}`, spawnOut.ID))
 	if waitResult2.Error != nil {
 		t.Fatalf("Wait(2) error: %v", waitResult2.Error)
 	}
@@ -339,7 +350,7 @@ func TestSubagentToolsIntegration_FullLifecycle(t *testing.T) {
 	}
 
 	// 8. Wait after close should fail
-	waitResult3 := WaitSubagent(nil, "tc-8", fmt.Sprintf(`{"id":"%s","timeout_seconds":1}`, spawnOut.ID))
+	waitResult3 := WaitSubagent(t.Context(), nil, "tc-8", fmt.Sprintf(`{"id":"%s","timeout_seconds":1}`, spawnOut.ID))
 	if waitResult3.Error == nil {
 		t.Fatalf("expected error after close")
 	}

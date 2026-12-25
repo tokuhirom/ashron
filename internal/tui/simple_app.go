@@ -7,7 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -20,15 +20,15 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/gen2brain/beeep"
 
+	"github.com/tokuhirom/ashron/internal/agent"
 	"github.com/tokuhirom/ashron/internal/agentsmd"
 	"github.com/tokuhirom/ashron/internal/customcmd"
-	"github.com/tokuhirom/ashron/internal/memory"
 	"github.com/tokuhirom/ashron/internal/plan"
 	"github.com/tokuhirom/ashron/internal/skills"
 
 	"github.com/tokuhirom/ashron/internal/api"
 	"github.com/tokuhirom/ashron/internal/config"
-	contextmgr "github.com/tokuhirom/ashron/internal/context"
+	"github.com/tokuhirom/ashron/internal/mcp"
 	"github.com/tokuhirom/ashron/internal/session"
 	"github.com/tokuhirom/ashron/internal/tools"
 )
@@ -40,31 +40,24 @@ type SimpleModel struct {
 	currentProviderName string
 	currentModelName    string
 	activeContext       config.ContextConfig
-	workspaceRoot       string
-	fsSessionGrants     map[string]map[string]bool
 
-	// API client
-	apiClient *api.Client
+	// The agent and what it is made of
+	agent       *agent.Agent
+	policy      *agent.Policy
+	mcp         *mcp.Manager
+	resultStore *tools.ResultStore
 
 	// UI components
 	textarea textarea.Model
 	spinner  spinner.Model
 	viewport viewport.Model
 
-	// Chat state
-	session  *api.ChatSession
+	// messages is the conversation. Only the Update goroutine touches it.
 	messages []api.Message
-
-	// Context manager
-	contextMgr *contextmgr.Manager
-
-	// Tool executor
-	toolExec *tools.Executor
 
 	// UI state
 	ready     bool
 	loading   bool
-	err       error
 	statusMsg string
 	height    int
 	width     int
@@ -74,17 +67,11 @@ type SimpleModel struct {
 	pendingToolCalls   []api.ToolCall
 	showApprovalDetail bool
 
-	// Current streaming message
-	currentMessage string
-
-	// Bytes received during current streaming response (for token estimate display)
-	streamingChars       int
-	streamingPromptChars int // estimated input size at request time
-
-	// Operation context for better error messages
-	currentOperation   string
+	// The operation in progress. run identifies it; see turnDoneMsg.
+	run                int
+	cancelRun          context.CancelFunc
+	live               *liveState
 	operationStartedAt time.Time
-	lastUserInput      string
 
 	commandRegistry *CommandRegistry
 
@@ -99,20 +86,16 @@ type SimpleModel struct {
 	currentUsage            *api.Usage
 	sessionPromptTokens     int
 	sessionCompletionTokens int
-	toolResultStore         *tools.ResultStore
-	scratchpad              *tools.Scratchpad
 
 	availableSkills         []skills.Skill
 	availableCustomCommands []customcmd.Command
 
-	collaborationMode string
+	// announcedMode is the mode the model was last told about.
+	announcedMode agent.Mode
 
 	// Session persistence
 	sess     *session.Session
 	isResume bool
-
-	// Cancel function for the current API call
-	cancelAPICall context.CancelFunc
 
 	// Live subagent summaries for display, updated by a periodic tick
 	subagentSummary []tools.SubagentSummary
@@ -125,22 +108,9 @@ type SimpleModel struct {
 
 	// viewportDirty tracks whether displayContent has changed since the last SetContent call.
 	viewportDirty bool
-}
 
-type fsAccessKind string
-
-const (
-	fsRead  fsAccessKind = "read"
-	fsWrite fsAccessKind = "write"
-	fsList  fsAccessKind = "list"
-)
-
-type fsAccessRequest struct {
-	Kind fsAccessKind
-	// Path is the absolute target path requested by the tool.
-	Path string
-	// Scope is the directory scope that can be granted for session-level reuse.
-	Scope string
+	// shownLive is the streamed text included in the last SetContent call.
+	shownLive string
 }
 
 // NewSimpleModel creates a new simplified application model.
@@ -165,24 +135,26 @@ func NewSimpleModel(cfg *config.Config, sess *session.Session) (*SimpleModel, er
 		return nil, err
 	}
 
-	// Create API client
-	apiClient := api.NewClient(provCfg, modelCfg, activeCtx)
-
-	// Create a context manager
-	ctxMgr := contextmgr.NewManager(activeCtx)
-
-	// Create tool executor
 	resultStore := tools.NewResultStore()
 	scratchpad := tools.NewScratchpad()
-	toolExec := tools.NewExecutor(&cfg.Tools, resultStore)
-	tools.ConfigureSubagentRuntime(apiClient, activeCtx)
+	mcpManager := mcp.NewManager(cfg.MCPServers, buildVersion)
+	policy := agent.NewPolicy(&cfg.Tools, workspaceRoot)
+	ag := agent.New(
+		api.NewClient(provCfg, modelCfg, activeCtx),
+		activeCtx,
+		tools.NewExecutor(&cfg.Tools, resultStore, mcpManager),
+		policy,
+		scratchpad,
+	)
+	tools.ConfigureSubagentRuntime(ag.SubagentRunner(&cfg.Tools))
 	tools.ConfigureScratchpad(scratchpad)
 
 	// Create UI components
 	ta := textarea.New()
 	ta.Placeholder = "Type your message... (Press Enter to send, /help for commands)"
 	ta.ShowLineNumbers = false
-	ta.CharLimit = 10000
+	ta.CharLimit = 0 // no limit: pasted text must not be cut off silently
+	ta.MaxHeight = 0
 	ta.SetHeight(3)
 	ta.Prompt = "❯ "
 	taStyles := ta.Styles()
@@ -202,17 +174,12 @@ func NewSimpleModel(cfg *config.Config, sess *session.Session) (*SimpleModel, er
 	availableSkills := skills.Discover()
 	availableCustomCommands := customcmd.Discover()
 
-	// Initialize chat session
-	chatSession := &api.ChatSession{Messages: []api.Message{}}
-
-	var messages []api.Message
+	messages := initialMessagesForNewSession(availableSkills, &cfg.Tools)
 	if isResume {
-		messages = sess.Messages
+		messages = refreshSystemPrompt(sess.Messages, messages[0])
 	} else {
 		sess = session.New(provName, modelName)
-		messages = initialMessagesForNewSession(availableSkills, &cfg.Tools)
 	}
-	chatSession.Messages = messages
 
 	initDisplay := buildHeaderLines(cfg.Tools.Yolo)
 
@@ -223,24 +190,21 @@ func NewSimpleModel(cfg *config.Config, sess *session.Session) (*SimpleModel, er
 		currentProviderName:     provName,
 		currentModelName:        modelName,
 		activeContext:           *activeCtx,
-		workspaceRoot:           workspaceRoot,
-		fsSessionGrants:         make(map[string]map[string]bool),
-		apiClient:               apiClient,
+		agent:                   ag,
+		policy:                  policy,
+		mcp:                     mcpManager,
+		resultStore:             resultStore,
+		live:                    &liveState{},
 		textarea:                ta,
 		spinner:                 sp,
 		viewport:                vp,
-		session:                 chatSession,
 		messages:                messages,
-		contextMgr:              ctxMgr,
-		toolExec:                toolExec,
-		toolResultStore:         resultStore,
-		scratchpad:              scratchpad,
 		statusMsg:               "Ready",
 		ready:                   true,
 		commandRegistry:         commandRegistry,
 		availableSkills:         availableSkills,
 		availableCustomCommands: availableCustomCommands,
-		collaborationMode:       "default",
+		announcedMode:           agent.ModeDefault,
 		displayContent:          initDisplay,
 		sess:                    sess,
 		isResume:                isResume,
@@ -335,9 +299,16 @@ func (m *SimpleModel) switchModel(modelName string) error {
 	} else {
 		m.activeContext = m.config.DefaultContext
 	}
-	m.apiClient = api.NewClient(provCfg, modelCfg, &m.activeContext)
-	m.contextMgr = contextmgr.NewManager(&m.activeContext)
-	tools.ConfigureSubagentRuntime(m.apiClient, &m.activeContext)
+	m.agent = m.agent.WithModel(api.NewClient(provCfg, modelCfg, &m.activeContext), &m.activeContext)
+	tools.ConfigureSubagentRuntime(m.agent.SubagentRunner(&m.config.Tools))
+	// Encrypted reasoning can only be read by the model that produced it.
+	m.messages = slices.Clone(m.messages)
+	for i := range m.messages {
+		m.messages[i].ResponseItems = nil
+	}
+	if m.sess != nil {
+		m.sess.Provider, m.sess.Model = provName, modelName
+	}
 	return nil
 }
 
@@ -351,17 +322,17 @@ func subagentTick() tea.Cmd {
 }
 
 // loadingTickMsg is sent periodically while loading to keep the display refreshed.
-type loadingTickMsg struct{}
+type loadingTickMsg struct{ run int }
 
-func loadingTick() tea.Cmd {
+func loadingTick(run int) tea.Cmd {
 	return tea.Tick(100*time.Millisecond, func(t time.Time) tea.Msg {
-		return loadingTickMsg{}
+		return loadingTickMsg{run: run}
 	})
 }
 
 // Init initializes the model
 func (m *SimpleModel) Init() tea.Cmd {
-	m.ReadAgentsMD()
+	m.warnIfNoAgentsMD()
 	m.viewportDirty = true
 	// Initialize viewport content
 	return tea.Batch(
@@ -371,80 +342,26 @@ func (m *SimpleModel) Init() tea.Cmd {
 	)
 }
 
-func (m *SimpleModel) ReadAgentsMD() {
-	// On resume the AGENTS.md system message is already in the conversation history.
-	if m.isResume {
+func (m *SimpleModel) warnIfNoAgentsMD() {
+	if m.isResume || agentsmd.ReadAgentsMD() != "" {
 		return
 	}
-
-	content := agentsmd.ReadAgentsMD()
-	if content == "" {
-		slog.Info("No AGENTS.md found in current or parent directories")
-		warningMsg := lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#FF0000")).
-			Bold(true).
-			Render("No AGENTS.md found. I suggest to use '/init' command to generate AGENTS.md.")
-		m.AddDisplayContent(warningMsg)
-		return
-	}
-
-	slog.Info("Add AGENTS.md content to session messages")
-	m.session.Messages = append(m.session.Messages, api.NewSystemMessage(string(content)))
+	m.AddDisplayContent(lipgloss.NewStyle().
+		Foreground(lipgloss.Color("#FFA500")).
+		Render("No AGENTS.md found. Use /init to generate one."))
 }
 
 func initialMessagesForNewSession(availableSkills []skills.Skill, toolsCfg *config.ToolsConfig) []api.Message {
-	systemPrompt := `You are Ashron, an AI coding assistant. You help users with programming tasks by:
-- Writing and editing code
-- Running commands
-- Explaining concepts
-- Debugging issues
-- Suggesting improvements
-
-You have access to tools for file operations and command execution. Always ask for approval before making changes unless the operation is pre-approved.`
-
-	systemPrompt += "\n\n" + sandboxSystemPrompt(toolsCfg)
-
-	if skillsPrompt := skills.MetadataPrompt(availableSkills); skillsPrompt != "" {
-		systemPrompt += "\n\n" + skillsPrompt
-	}
-
-	cwd, _ := os.Getwd()
-	if memSection := memory.SystemPromptSection(cwd); memSection != "" {
-		systemPrompt += "\n\n" + memSection
-	}
-
-	return []api.Message{api.NewSystemMessage(systemPrompt)}
+	return []api.Message{api.NewSystemMessage(agent.SystemPrompt(toolsCfg, availableSkills))}
 }
 
-// sandboxSystemPrompt returns a section describing the command execution
-// environment so the model understands any filesystem restrictions.
-func sandboxSystemPrompt(cfg *config.ToolsConfig) string {
-	if cfg.Yolo {
-		return `## Command Execution Environment
-Commands run WITHOUT a sandbox. You have unrestricted access to the filesystem, network, and system resources.`
+// refreshSystemPrompt replaces the prompt stored in a session, because the date,
+// configuration and AGENTS.md may have changed since.
+func refreshSystemPrompt(stored []api.Message, prompt api.Message) []api.Message {
+	if len(stored) > 0 && stored[0].Role == "system" {
+		stored = stored[1:]
 	}
-
-	effectiveMode := tools.EffectiveSandboxMode(cfg, tools.ExecuteCommandArgs{})
-	if effectiveMode == "off" {
-		return `## Command Execution Environment
-Commands run WITHOUT a sandbox. You have unrestricted access to the filesystem, network, and system resources.`
-	}
-
-	cwd, _ := os.Getwd()
-
-	return fmt.Sprintf(`## Command Execution Environment
-Commands run inside a sandbox with the following restrictions:
-
-- **Working directory**: %s (full read/write access)
-- **Temporary directories**: /tmp, /var/tmp (read/write access)
-- **Rest of filesystem**: read-only
-- **Network**: allowed
-- **Global writes are blocked**: you cannot write outside the working directory or /tmp. This means:
-  - Installing packages globally (e.g. npm install -g, pip install --user to ~/.local) will fail
-  - Writing to home directory files (e.g. ~/.bashrc, ~/.config) will fail
-  - Use project-local installs instead (e.g. npm install, go get, pip install -t ./vendor)
-
-When a command fails due to permission errors, consider whether a sandbox restriction is the cause and suggest a project-local alternative.`, cwd)
+	return api.RepairToolPairs(append([]api.Message{prompt}, stored...))
 }
 
 // StartNewSession saves current progress and switches to a brand new session.
@@ -457,25 +374,14 @@ func (m *SimpleModel) StartNewSession() tea.Cmd {
 	m.scrolledToBottom = false
 
 	m.messages = initialMessagesForNewSession(m.availableSkills, &m.config.Tools)
-	m.session.Messages = m.messages
 	m.pendingToolCalls = nil
-	m.fsSessionGrants = make(map[string]map[string]bool)
+	m.policy.ResetGrants()
+	m.announcedMode = agent.ModeDefault
 	m.waitingForApproval = false
-	m.currentMessage = ""
 	m.currentUsage = nil
-	m.loading = false
-	m.err = nil
-	m.cancelAPICall = nil
-	m.currentOperation = ""
-	m.operationStartedAt = time.Time{}
+	m.endRun()
 
 	m.resetDisplayHeader()
-
-	agents := agentsmd.ReadAgentsMD()
-	if agents != "" {
-		m.session.Messages = append(m.session.Messages, api.NewSystemMessage(agents))
-		m.messages = m.session.Messages
-	}
 
 	m.saveSession()
 	m.AddDisplayContent(lipgloss.NewStyle().
@@ -552,6 +458,10 @@ func (m *SimpleModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		// Escape cancels the current API request when loading
+		if msg.Code == tea.KeyEsc && m.waitingForApproval {
+			m.rejectPendingTools()
+			return m, nil
+		}
 		if msg.Code == tea.KeyEsc && m.loading {
 			m.cancelCurrentRequest()
 			return m, nil
@@ -598,9 +508,15 @@ func (m *SimpleModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		switch msg.Code {
+		case tea.KeyPgUp:
+			m.viewport.PageUp()
+			return m, nil
+		case tea.KeyPgDown:
+			m.viewport.PageDown()
+			return m, nil
 		case tea.KeyEnter:
 			// Send a message (blocked while loading)
-			if !m.loading {
+			if !m.loading && !m.waitingForApproval {
 				input := m.textarea.Value()
 				if strings.TrimSpace(input) != "" {
 					// Check for commands
@@ -619,23 +535,14 @@ func (m *SimpleModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.waitingForApproval && msg.Text != "" {
 				switch msg.Text {
 				case "y", "Y":
-					m.approvePendingTools()
-					return m, m.startToolExecution()
+					m.waitingForApproval = false
+					return m, m.executeNextTool()
 				case "s", "S":
-					granted := m.rememberPendingFSAccess()
-					if granted > 0 {
-						m.AddDisplayContent(lipgloss.NewStyle().
-							Foreground(lipgloss.Color("#04B575")).
-							Render(fmt.Sprintf("✓ Remembered %d external filesystem permission(s) for this session", granted)))
-					}
-					m.approvePendingTools()
-					return m, m.startToolExecution()
+					m.allowPendingForSession()
+					m.waitingForApproval = false
+					return m, m.executeNextTool()
 				case "n", "N":
-					m.cancelPendingTools()
-					cancelMsg := lipgloss.NewStyle().
-						Foreground(lipgloss.Color("#FF3333")).
-						Render("✗ Tool execution cancelled")
-					m.AddDisplayContent(cancelMsg, "")
+					m.rejectPendingTools()
 					return m, nil
 				case "d", "D":
 					m.showApprovalDetail = !m.showApprovalDetail
@@ -644,115 +551,14 @@ func (m *SimpleModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
-	case StreamOutput:
-		// Handle streaming output - add to display content
-		m.loading = false
-		m.statusMsg = "Ready"
-		m.currentOperation = ""
-		m.operationStartedAt = time.Time{}
+	case turnDoneMsg:
+		return m, m.handleTurnDone(msg)
 
-		// Update token usage if provided
-		if msg.Usage != nil {
-			m.currentUsage = msg.Usage
-			m.sessionPromptTokens += msg.Usage.PromptTokens
-			m.sessionCompletionTokens += msg.Usage.CompletionTokens
-		}
+	case toolDoneMsg:
+		return m, m.handleToolDone(msg)
 
-		// Render the assistant's markdown text and add to display.
-		assistantLabel := lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#FAFAFA")).
-			Render("Ashron: ")
-		if msg.AssistantText != "" {
-			rendered := renderMarkdown(msg.AssistantText, m.width)
-			lines := strings.Split(rendered, "\n")
-			for i, line := range lines {
-				if i == 0 {
-					m.AddDisplayContent(assistantLabel + line)
-				} else if line != "" {
-					m.AddDisplayContent(line)
-				}
-			}
-		} else {
-			// Tool-only response: show label so the user knows the assistant acted.
-			m.AddDisplayContent(assistantLabel)
-		}
-		for _, line := range msg.ToolLines {
-			m.AddDisplayContent(line)
-		}
-
-		// Check if we have pending tool calls
-		if len(m.pendingToolCalls) > 0 {
-			m.checkToolApproval()
-			if m.waitingForApproval {
-				m.viewport.GotoBottom() // tweaks
-				return m, nil
-			}
-			// Auto-approve and execute
-			m.approvePendingTools()
-			return m, m.startToolExecution()
-		}
-
-		// Auto-save session after assistant response
-		m.saveSession()
-		m.savePlanIfNeeded(msg.AssistantText)
-
-		// Agent finished processing - send notification
-		m.sendCompletionNotification()
-		return m, nil
-
-	case toolExecutionMsg:
-		// Handle tool execution result
-		m.handleToolResult(msg)
-
-		// Add any output from tool execution to display
-		if msg.output != "" {
-			lines := strings.Split(msg.output, "\n")
-			for _, line := range lines {
-				if line != "" {
-					m.AddDisplayContent(line)
-				}
-			}
-		}
-
-		if msg.moreTools {
-			// More pending tools to execute - show the next tool name.
-			return m, m.startToolExecution()
-		} else if msg.hasMore {
-			m.currentOperation = "Processing tool results"
-			m.operationStartedAt = time.Now()
-			return m, m.continueConversation()
-		} else {
-			// All processing done - send notification
-			m.currentOperation = ""
-			m.operationStartedAt = time.Time{}
-			m.sendCompletionNotification()
-		}
-
-		return m, nil
-
-	case errorMsg:
-		m.err = msg.error
-		m.loading = false
-		m.statusMsg = "Error: " + msg.error.Error()
-		m.currentOperation = ""
-		m.operationStartedAt = time.Time{}
-
-		// Add error to display content
-		errorMessage := msg.error.Error()
-		width := m.width - 4
-		if width < 40 {
-			width = 40
-		}
-		errorDisplay := lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#FF3333")).
-			Bold(true).
-			Width(width).
-			Render("✗ Error: " + errorMessage)
-		lines := strings.Split(errorDisplay, "\n")
-		for _, line := range lines {
-			m.AddDisplayContent(line)
-		}
-		m.AddDisplayContent("")
+	case compactDoneMsg:
+		m.handleCompactDone(msg)
 		return m, nil
 
 	case spinner.TickMsg:
@@ -761,9 +567,12 @@ func (m *SimpleModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, spinCmd
 
 	case loadingTickMsg:
+		if msg.run != m.run {
+			return m, nil // a newer operation has its own ticker
+		}
 		if m.loading {
 			_, m.cmdOutputLines = tools.GetCommandProgress()
-			return m, loadingTick()
+			return m, loadingTick(msg.run)
 		}
 		m.cmdOutputLines = nil
 		return m, nil
@@ -772,22 +581,14 @@ func (m *SimpleModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.subagentSummary = tools.GetSubagentsSummary()
 		return m, subagentTick()
 
-	case shellCmdMsg:
-		m.handleShellCmdMsg(msg)
+	case mcpStatusMsg:
+		m.showMCPStatus(msg.servers)
 		return m, nil
 
-	case compactDoneMsg:
-		m.messages = msg.compacted
-		if msg.err != nil {
-			errLine := lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#FF7F50")).
-				Render(fmt.Sprintf("Context compaction failed (kept pruned): %v", msg.err))
-			m.AddDisplayContent(errLine, "")
-		} else {
-			info := lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#626262")).
-				Render(fmt.Sprintf("Context compacted: %d → %d messages", msg.originalCount, len(msg.compacted)))
-			m.AddDisplayContent(info, "")
+	case shellCmdMsg:
+		if msg.run == m.run {
+			m.endRun()
+			m.handleShellCmdMsg(msg)
 		}
 		return m, nil
 	}
@@ -1039,15 +840,11 @@ func (m *SimpleModel) renderFooter() string {
 
 	// Status line above the textarea
 	if m.loading {
-		operation := m.currentOperation
-		if operation == "" {
-			operation = "Processing"
+		text, operation := m.live.snapshot()
+		if text != "" {
+			operation += fmt.Sprintf(" (~%d tokens)", m.agent.Context.GetTokenUsage([]api.Message{{Content: text}}))
 		}
-		if operation == "Receiving AI response" && m.streamingChars > 0 {
-			outTokens := m.streamingChars / 4
-			inTokens := m.streamingPromptChars / 4
-			operation = fmt.Sprintf("Receiving AI response (↑~%d in | ↓~%d out)", inTokens, outTokens)
-		}
+		operation = clipRunes(strings.ReplaceAll(sanitizeForDisplay(operation), "\n", " "), max(m.width-60, 20))
 		elapsed := ""
 		if !m.operationStartedAt.IsZero() {
 			elapsed = fmt.Sprintf(" [%5.1fs]", time.Since(m.operationStartedAt).Seconds())
@@ -1062,16 +859,12 @@ func (m *SimpleModel) renderFooter() string {
 				lastLine = "(starting...)"
 			}
 			maxLen := m.width - lipgloss.Width(label) - 2
-			if maxLen > 0 && len(lastLine) > maxLen {
-				lastLine = lastLine[:maxLen-1] + "…"
-			}
+			lastLine = clipRunes(sanitizeForDisplay(lastLine), maxLen)
 			b.WriteString(label + lipgloss.NewStyle().Foreground(lipgloss.Color("#666666")).Render(lastLine) + "\n")
 		}
 		for _, line := range m.cmdOutputLines {
 			maxLen := m.width - 4
-			if maxLen > 0 && len(line) > maxLen {
-				line = line[:maxLen-1] + "…"
-			}
+			line = clipRunes(sanitizeForDisplay(line), maxLen)
 			b.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("#666666")).Render("  │ "+line) + "\n")
 		}
 	} else if m.waitingForApproval {
@@ -1082,10 +875,7 @@ func (m *SimpleModel) renderFooter() string {
 	// The textarea is replaced by the approval prompt while waiting for
 	// tool approval; otherwise the normal textarea is shown.
 	if m.waitingForApproval {
-		promptText := "[y] Approve once   [n] Deny   [d] Toggle details"
-		if len(m.pendingFSAccessRequests()) > 0 {
-			promptText = "[y] Approve once   [s] Allow for session   [n] Deny   [d] Toggle details"
-		}
+		promptText := "[y] Approve once   [s] Allow for session   [n] Reject   [d] Toggle details"
 		prompt := lipgloss.NewStyle().
 			Foreground(approvalBorderColor).
 			Render(promptText)
@@ -1101,8 +891,8 @@ func (m *SimpleModel) renderFooter() string {
 
 	b.WriteString("\n")
 	var modeStr string
-	switch m.collaborationMode {
-	case "plan":
+	switch m.policy.Mode() {
+	case agent.ModePlan:
 		modeStr = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#FFD700")).
 			Bold(true).
@@ -1111,7 +901,7 @@ func (m *SimpleModel) renderFooter() string {
 				Foreground(lipgloss.Color("#626262")).
 				Italic(true).
 				Render(" mode (Shift+Tab to toggle)")
-	case "auto_edit":
+	case agent.ModeAutoEdit:
 		modeStr = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#04B575")).
 			Bold(true).
@@ -1129,7 +919,7 @@ func (m *SimpleModel) renderFooter() string {
 	b.WriteString(modeStr)
 
 	// Always-visible status line: provider/model + session token totals + context status
-	estimatedTokens, compactThreshold, autoCompact := m.contextMgr.CompactionStatus(m.messages)
+	estimatedTokens, compactThreshold, autoCompact := m.agent.Context.CompactionStatus(m.messages)
 	b.WriteString("\n")
 	infoStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#626262")).Italic(true)
 
@@ -1191,7 +981,7 @@ func (m *SimpleModel) renderApprovalPanel() string {
 
 		sb.WriteString("\n")
 		sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("#A0A0A0")).Render("     why: " + why))
-		if req, needed, err := requiredFSAccess(tc, m.workspaceRoot); err == nil && needed && !m.hasFSGrant(req.Kind, req.Scope) {
+		if req, outside, err := m.policy.ExternalAccess(tc); err == nil && outside {
 			sb.WriteString("\n")
 			sb.WriteString(lipgloss.NewStyle().
 				Foreground(lipgloss.Color("#FFCC66")).
@@ -1202,7 +992,7 @@ func (m *SimpleModel) renderApprovalPanel() string {
 			sb.WriteString(detail)
 		} else if m.showApprovalDetail {
 			sb.WriteString("\n")
-			sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("#808080")).Render("     args: " + truncateForApproval(tc.Function.Arguments)))
+			sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("#808080")).Render("     args: " + sanitizeForDisplay(tc.Function.Arguments)))
 		}
 		if i < len(calls)-1 && i < maxItems-1 {
 			sb.WriteString("\n")
@@ -1219,7 +1009,7 @@ func (m *SimpleModel) renderApprovalPanel() string {
 func (m *SimpleModel) pendingApprovalCalls() []api.ToolCall {
 	calls := make([]api.ToolCall, 0, len(m.pendingToolCalls))
 	for _, tc := range m.pendingToolCalls {
-		if !m.isAutoApproved(tc.Function.Name, tc.Function.Arguments) {
+		if m.callNeedsApproval(tc) {
 			calls = append(calls, tc)
 		}
 	}
@@ -1234,7 +1024,7 @@ func summarizeToolForApproval(tc api.ToolCall) string {
 		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err == nil && strings.TrimSpace(args.Command) != "" {
 			oneLiner = "execute_command: " + truncateForApproval(args.Command)
 		}
-	case "read_file", "write_file", "list_directory", "search_and_replace", "replace_range":
+	case "read_file", "write_file", "list_directory", "search_and_replace", "replace_range", "find_files", "grep_files":
 		var args struct {
 			Path string `json:"path"`
 		}
@@ -1259,7 +1049,12 @@ func summarizeToolForApproval(tc api.ToolCall) string {
 
 	if oneLiner == "" {
 		oneLiner = tc.Function.Name
+		if strings.HasPrefix(oneLiner, mcp.ToolPrefix) {
+			// The user has to judge the call, and only the arguments tell what it does.
+			oneLiner += " " + truncateForApproval(tc.Function.Arguments)
+		}
 	}
+	oneLiner = strings.ReplaceAll(sanitizeForDisplay(oneLiner), "\n", " ")
 	return oneLiner
 }
 
@@ -1276,11 +1071,11 @@ func approvalWhy(tc api.ToolCall) string {
 		}
 		return "Runs a shell command."
 	case "write_file":
-		return "Writes file contents; existing files are backed up before overwrite."
+		return "Writes file contents (diff above); existing files are backed up."
 	case "search_and_replace":
-		return "Replaces all matching text in a file and creates a backup first."
+		return "Edits a file (diff above) and creates a backup first."
 	case "replace_range":
-		return "Replaces a specific line range in a file and creates a backup first."
+		return "Edits a file (diff above) and creates a backup first."
 	case "read_file":
 		return "Reads file contents."
 	case "list_directory":
@@ -1290,6 +1085,9 @@ func approvalWhy(tc api.ToolCall) string {
 	case "read_skill":
 		return "Reads installed skill instructions."
 	default:
+		if strings.HasPrefix(tc.Function.Name, mcp.ToolPrefix) {
+			return "Calls a tool of an external MCP server, which runs outside the sandbox."
+		}
 		return "Uses an internal tool."
 	}
 }
@@ -1383,76 +1181,18 @@ func approvalInlineDetail(tc api.ToolCall) string {
 			if i > 0 {
 				prefix = "       "
 			}
-			sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("#F8F8F2")).Render(prefix + line))
+			sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("#F8F8F2")).Render(prefix + sanitizeForDisplay(line)))
 			if i < len(cmdLines)-1 {
 				sb.WriteString("\n")
 			}
 		}
 		return sb.String()
-
-	case "write_file":
-		var args struct {
-			Path    string `json:"path"`
-			Content string `json:"content"`
-		}
-		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil || args.Content == "" {
-			return ""
-		}
-		// Show up to 10 lines of the file content as a preview.
-		const maxPreviewLines = 10
-		contentLines := strings.Split(args.Content, "\n")
-		preview := contentLines
-		if len(preview) > maxPreviewLines {
-			preview = preview[:maxPreviewLines]
-		}
-		var sb strings.Builder
-		for _, line := range preview {
-			sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("#808080")).Render("     " + line))
-			sb.WriteString("\n")
-		}
-		if len(contentLines) > maxPreviewLines {
-			sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("#626262")).Italic(true).
-				Render(fmt.Sprintf("     ... (%d more lines)", len(contentLines)-maxPreviewLines)))
-			return sb.String()
-		}
-		return strings.TrimRight(sb.String(), "\n")
-
-	case "search_and_replace":
-		var args struct {
-			Search  string `json:"search"`
-			Replace string `json:"replace"`
-		}
-		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
-			return ""
-		}
-		return lipgloss.NewStyle().Foreground(lipgloss.Color("#808080")).Render(
-			"     search: " + truncateForApproval(args.Search) + "\n     replace: " + truncateForApproval(args.Replace),
-		)
-
-	case "replace_range":
-		var args struct {
-			StartLine int    `json:"start_line"`
-			EndLine   int    `json:"end_line"`
-			Content   string `json:"content"`
-		}
-		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
-			return ""
-		}
-		preview := truncateForApproval(args.Content)
-		return lipgloss.NewStyle().Foreground(lipgloss.Color("#808080")).Render(
-			fmt.Sprintf("     lines: %d-%d\n     content: %s", args.StartLine, args.EndLine, preview),
-		)
 	}
 	return ""
 }
 
 func truncateForApproval(s string) string {
-	s = strings.TrimSpace(s)
-	const maxLen = 120
-	if len(s) <= maxLen {
-		return s
-	}
-	return s[:maxLen-3] + "..."
+	return clipRunes(strings.TrimSpace(s), 120)
 }
 
 func isShiftTab(msg tea.KeyPressMsg) bool {
@@ -1462,37 +1202,63 @@ func isShiftTab(msg tea.KeyPressMsg) bool {
 	return msg.String() == "shift+tab"
 }
 
+// toggleCollaborationMode cycles default → accept edits → plan. The model is told
+// with the next message, because the conversation may be in use right now.
 func (m *SimpleModel) toggleCollaborationMode() {
-	switch m.collaborationMode {
-	case "default":
-		m.collaborationMode = "auto_edit"
-		m.messages = append(m.messages, api.NewSystemMessage("Collaboration mode is Accept Edits. File edits (write_file, search_and_replace, replace_range) are auto-approved. Execute file changes directly; commands still require approval."))
-		m.AddDisplayContent(lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#04B575")).
-			Render("Mode switched: ACCEPT EDITS"))
-	case "auto_edit":
-		m.collaborationMode = "plan"
-		m.messages = append(m.messages, api.NewSystemMessage("Collaboration mode is Plan. First provide a concise plan and wait for explicit user approval before running tools or making code changes."))
-		m.AddDisplayContent(lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#FFD700")).
-			Render("Mode switched: PLAN"))
-	default:
-		m.collaborationMode = "default"
-		m.messages = append(m.messages, api.NewSystemMessage("Collaboration mode is Default. Execute the request directly when feasible, using tools and edits as needed."))
-		m.AddDisplayContent(lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#626262")).
-			Render("Mode switched: DEFAULT"))
+	next, color := agent.ModeDefault, "#626262"
+	switch m.policy.Mode() {
+	case agent.ModeDefault:
+		next, color = agent.ModeAutoEdit, "#04B575"
+	case agent.ModeAutoEdit:
+		next, color = agent.ModePlan, "#FFD700"
 	}
+	m.policy.SetMode(next)
+	m.AddDisplayContent(lipgloss.NewStyle().
+		Foreground(lipgloss.Color(color)).
+		Render("Mode switched: " + modeLabel(next)))
+}
+
+func modeLabel(mode agent.Mode) string {
+	switch mode {
+	case agent.ModeAutoEdit:
+		return "ACCEPT EDITS"
+	case agent.ModePlan:
+		return "PLAN"
+	default:
+		return "DEFAULT"
+	}
+}
+
+func (m *SimpleModel) announceMode() {
+	mode, previous := m.policy.Mode(), m.announcedMode
+	m.announcedMode = mode
+	if (mode == agent.ModePlan) == (previous == agent.ModePlan) {
+		return
+	}
+	text := "Plan mode is off. Carry out requests directly."
+	if mode == agent.ModePlan {
+		text = "Plan mode is on. Investigate as needed, then present a concise plan. Do not change anything until the user leaves plan mode; file edits are refused."
+	}
+	m.messages = append(m.messages, api.NewSystemMessage(text))
 }
 
 // updateViewportContent updates the viewport with current display content.
 // It only calls SetContent when the content has changed (viewportDirty),
 // to avoid resetting the scroll position on every render.
 func (m *SimpleModel) updateViewportContent() {
-	if !m.viewportDirty {
+	live, _ := m.live.snapshot()
+	if !m.viewportDirty && live == m.shownLive {
 		return
 	}
+	follow := m.viewport.AtBottom()
 	content := strings.Join(m.displayContent, "\n")
+	if live != "" {
+		content += "\n" + lipgloss.NewStyle().Width(max(m.width-2, 20)).Render(sanitizeForDisplay(live))
+	}
+	m.shownLive = live
+	if follow {
+		defer m.viewport.GotoBottom()
+	}
 	m.viewport.SetContent(content)
 	m.viewportDirty = false
 }
@@ -1590,7 +1356,7 @@ func (m *SimpleModel) RenderStatus() tea.Cmd {
   YOLO Mode: %v
   Auto-Approve Tools: %d
   Auto-Approve Commands: %d`,
-		strings.ToUpper(m.collaborationMode),
+		modeLabel(m.policy.Mode()),
 		m.currentModelName,
 		m.currentProviderName,
 		cwd,
@@ -1673,24 +1439,19 @@ func (m *SimpleModel) RenderSessions(args []string) tea.Cmd {
 			return nil
 		}
 
+		m.sess = sess // before switchModel, which records the model in it
 		if err := m.switchModel(sess.Model); err != nil {
 			m.AddDisplayContent(lipgloss.NewStyle().
 				Foreground(lipgloss.Color("#FFA500")).
 				Render(fmt.Sprintf("Warning: could not switch model to %s: %v", sess.Model, err)))
 		}
 
-		m.sess = sess
 		m.isResume = true
-		m.messages = sess.Messages
-		m.session.Messages = sess.Messages
+		m.messages = refreshSystemPrompt(sess.Messages, initialMessagesForNewSession(m.availableSkills, &m.config.Tools)[0])
+		m.policy.ResetGrants()
 		m.pendingToolCalls = nil
 		m.waitingForApproval = false
-		m.currentMessage = ""
-		m.loading = false
-		m.err = nil
-		m.cancelAPICall = nil
-		m.currentOperation = ""
-		m.operationStartedAt = time.Time{}
+		m.endRun()
 		m.resetDisplayHeader()
 		m.restoreSessionDisplay()
 		m.viewport.GotoBottom()
@@ -1732,19 +1493,24 @@ func (m *SimpleModel) RenderSessions(args []string) tea.Cmd {
 }
 
 func (m *SimpleModel) RenderTools() tea.Cmd {
-	all := tools.GetAllTools()
+	defs := tools.GetBuiltinTools()
+	for _, st := range m.mcp.Status() {
+		for _, name := range st.Tools {
+			defs = append(defs, api.Tool{Function: api.FunctionDef{Name: name}})
+		}
+	}
 	var sb strings.Builder
 	sb.WriteString("Available Tools and Approval Policy:\n")
-	for _, t := range all {
-		policy := "manual approval"
-		if m.config.Tools.Yolo {
-			policy = "auto-approved (YOLO)"
-		} else if containsString(m.config.Tools.AutoApproveTools, t.Name) {
+	for _, d := range defs {
+		name := d.Function.Name
+		policy := "asks for approval"
+		switch {
+		case name == "execute_command" && !m.config.Tools.Yolo:
+			policy = fmt.Sprintf("asks, except for %d command rule(s)", len(m.config.Tools.AutoApproveCommands))
+		case m.policy.AutoApproved(api.ToolCall{Function: api.FunctionCall{Name: name, Arguments: `{"path":"example"}`}}):
 			policy = "auto-approved"
-		} else if t.Name == "execute_command" && len(m.config.Tools.AutoApproveCommands) > 0 {
-			policy = fmt.Sprintf("manual (command rules: %d, unsandboxed always manual)", len(m.config.Tools.AutoApproveCommands))
 		}
-		fmt.Fprintf(&sb, "  - %s: %s\n", t.Name, policy)
+		fmt.Fprintf(&sb, "  - %s: %s\n", name, policy)
 	}
 
 	msg := lipgloss.NewStyle().
@@ -1867,134 +1633,6 @@ func buildHeaderLines(yolo bool) []string {
 	return lines
 }
 
-func containsString(items []string, target string) bool {
-	for _, item := range items {
-		if item == target {
-			return true
-		}
-	}
-	return false
-}
-
-func (m *SimpleModel) pendingFSAccessRequests() []fsAccessRequest {
-	reqs := make([]fsAccessRequest, 0)
-	for _, tc := range m.pendingApprovalCalls() {
-		req, needed, err := requiredFSAccess(tc, m.workspaceRoot)
-		if err != nil || !needed {
-			continue
-		}
-		if m.hasFSGrant(req.Kind, req.Scope) {
-			continue
-		}
-		reqs = append(reqs, req)
-	}
-	return reqs
-}
-
-func (m *SimpleModel) rememberPendingFSAccess() int {
-	reqs := m.pendingFSAccessRequests()
-	for _, req := range reqs {
-		m.addFSGrant(req.Kind, req.Scope)
-	}
-	return len(reqs)
-}
-
-func (m *SimpleModel) hasFSGrant(kind fsAccessKind, scope string) bool {
-	grants, ok := m.fsSessionGrants[string(kind)]
-	if !ok {
-		return false
-	}
-	for granted := range grants {
-		if pathWithin(granted, scope) {
-			return true
-		}
-	}
-	return false
-}
-
-func (m *SimpleModel) addFSGrant(kind fsAccessKind, scope string) {
-	if m.fsSessionGrants == nil {
-		m.fsSessionGrants = make(map[string]map[string]bool)
-	}
-	key := string(kind)
-	if _, ok := m.fsSessionGrants[key]; !ok {
-		m.fsSessionGrants[key] = make(map[string]bool)
-	}
-	m.fsSessionGrants[key][scope] = true
-}
-
-func requiredFSAccess(tc api.ToolCall, workspaceRoot string) (fsAccessRequest, bool, error) {
-	parsePath := func(arguments string) (string, error) {
-		var args struct {
-			Path string `json:"path"`
-		}
-		if err := json.Unmarshal([]byte(arguments), &args); err != nil {
-			return "", err
-		}
-		if strings.TrimSpace(args.Path) == "" {
-			return "", fmt.Errorf("empty path")
-		}
-		return args.Path, nil
-	}
-
-	var kind fsAccessKind
-	var rawPath string
-	switch tc.Function.Name {
-	case "read_file":
-		kind = fsRead
-		p, err := parsePath(tc.Function.Arguments)
-		if err != nil {
-			return fsAccessRequest{}, false, err
-		}
-		rawPath = p
-	case "list_directory":
-		kind = fsList
-		p, err := parsePath(tc.Function.Arguments)
-		if err != nil {
-			return fsAccessRequest{}, false, err
-		}
-		rawPath = p
-	case "write_file", "search_and_replace", "replace_range":
-		kind = fsWrite
-		p, err := parsePath(tc.Function.Arguments)
-		if err != nil {
-			return fsAccessRequest{}, false, err
-		}
-		rawPath = p
-	default:
-		return fsAccessRequest{}, false, nil
-	}
-
-	cleaned := filepath.Clean(rawPath)
-	abs, err := filepath.Abs(cleaned)
-	if err != nil {
-		return fsAccessRequest{}, false, err
-	}
-	abs = filepath.Clean(abs)
-	if pathWithin(workspaceRoot, abs) {
-		return fsAccessRequest{}, false, nil
-	}
-
-	scope := abs
-	if kind == fsRead || kind == fsWrite {
-		scope = filepath.Dir(abs)
-	}
-	return fsAccessRequest{Kind: kind, Path: abs, Scope: scope}, true, nil
-}
-
-func pathWithin(base, target string) bool {
-	base = filepath.Clean(base)
-	target = filepath.Clean(target)
-	rel, err := filepath.Rel(base, target)
-	if err != nil {
-		return false
-	}
-	if rel == "." {
-		return true
-	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
-}
-
 // Helper functions for managing messages
 func (m *SimpleModel) addUserMessage(content string) {
 	m.messages = append(m.messages, api.NewUserMessage(content))
@@ -2002,264 +1640,78 @@ func (m *SimpleModel) addUserMessage(content string) {
 	m.saveSession()
 }
 
-// checkToolApproval checks if tools need approval
-func (m *SimpleModel) checkToolApproval() {
-	if m.config.Tools.Yolo {
-		m.approvePendingTools()
-		return
-	}
-
-	needsApproval := false
-	for _, tc := range m.pendingToolCalls {
-		if !m.isAutoApproved(tc.Function.Name, tc.Function.Arguments) {
-			needsApproval = true
-			break
-		}
-	}
-
-	if needsApproval {
-		m.waitingForApproval = true
-		m.loading = false
-		if len(m.pendingFSAccessRequests()) > 0 {
-			m.statusMsg = "Tools require approval. [y]=once, [s]=allow filesystem scope for this session."
-		} else {
-			m.statusMsg = "Tools require approval. Press [y] to approve."
-		}
-	} else {
-		m.approvePendingTools()
-	}
+func (m *SimpleModel) callNeedsApproval(tc api.ToolCall) bool {
+	return m.policy.Denied(tc) == "" && !m.policy.AutoApproved(tc)
 }
 
-// fileEditTools is the set of tools auto-approved in "accept edits" mode.
-var fileEditTools = map[string]bool{
-	"write_file":         true,
-	"search_and_replace": true,
-	"replace_range":      true,
+func (m *SimpleModel) needsApproval() bool {
+	return slices.ContainsFunc(m.pendingToolCalls, m.callNeedsApproval)
 }
 
-// isAutoApproved checks if a tool is auto-approved
-func (m *SimpleModel) isAutoApproved(toolName string, arguments string) bool {
-	if m.config.Tools.Yolo {
-		return true
-	}
-	if req, needed, err := requiredFSAccess(api.ToolCall{
-		Function: api.FunctionCall{Name: toolName, Arguments: arguments},
-	}, m.workspaceRoot); err == nil && needed && !m.hasFSGrant(req.Kind, req.Scope) {
-		// Workspace-external filesystem access requires explicit approval
-		// unless the scope was already granted for this session.
-		return false
-	}
-
-	if req, needed, err := requiredFSAccess(api.ToolCall{
-		Function: api.FunctionCall{Name: toolName, Arguments: arguments},
-	}, m.workspaceRoot); err == nil && needed && !m.hasFSGrant(req.Kind, req.Scope) {
-		// Workspace-external filesystem access requires explicit approval
-		// unless the scope was already granted for this session.
-		return false
-	}
-
-	if m.collaborationMode == "auto_edit" && fileEditTools[toolName] {
-		return true
-	}
-	if toolName == "execute_command" {
-		var args tools.ExecuteCommandArgs
-		if err := json.Unmarshal([]byte(arguments), &args); err != nil {
-			slog.Error("Failed to parse tool arguments",
-				slog.Any("error", err),
-				slog.Any("arguments", arguments))
-			return false
-		}
-
-		// Never auto-approve unsandboxed command execution.
-		if strings.EqualFold(tools.EffectiveSandboxMode(&m.config.Tools, args), "off") {
-			return false
-		}
-	}
-
-	for _, approved := range m.config.Tools.AutoApproveTools {
-		if approved == toolName {
-			return true
-		}
-	}
-	if toolName == "execute_command" {
-		var args tools.ExecuteCommandArgs
-		if err := json.Unmarshal([]byte(arguments), &args); err != nil {
-			slog.Error("Failed to parse tool arguments",
-				slog.Any("error", err),
-				slog.Any("arguments", arguments))
-			return false
-		}
-
-		for _, cmd := range m.config.Tools.AutoApproveCommands {
-			if strings.HasPrefix(cmd, "/") && strings.HasSuffix(cmd, "/") {
-				// match '/git add .*/' style. regexp match is required.
-				pattern := strings.TrimPrefix(strings.TrimSuffix(cmd, "/"), "/")
-				matched, err := regexp.MatchString(pattern, args.Command)
-				if err != nil {
-					slog.Error("Invalid regex in auto-approve command",
-						slog.Any("error", err),
-						slog.String("pattern", pattern))
-					continue
-				}
-				if matched {
-					slog.Debug("Command matched auto-approve command(regexp)",
-						slog.String("pattern", pattern),
-						slog.String("command", args.Command))
-					return true
-				}
-			} else {
-				if cmd == args.Command {
-					slog.Debug("Command matched auto-approve command(strict)",
-						slog.String("pattern", cmd),
-						slog.String("command", args.Command))
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-// approvePendingTools marks pending tool calls as approved.
-func (m *SimpleModel) approvePendingTools() {
-	m.waitingForApproval = false
-	m.loading = true
-	m.statusMsg = "Executing tools..."
-	m.operationStartedAt = time.Now()
-}
-
-// startToolExecution sets the currentOperation label to the next pending tool
-// name and returns a command that executes it.  Callers must ensure
-// pendingToolCalls is non-empty before calling.
-func (m *SimpleModel) startToolExecution() tea.Cmd {
-	if len(m.pendingToolCalls) == 0 {
-		return nil
-	}
-	m.currentOperation = "Executing: " + m.pendingToolCalls[0].Function.Name
-	m.operationStartedAt = time.Now()
-	return m.executeNextTool()
-}
-
-// cancelPendingTools cancels pending tool calls
-func (m *SimpleModel) cancelPendingTools() {
-	m.waitingForApproval = false
-	m.pendingToolCalls = nil
-	m.statusMsg = "Tool execution cancelled"
-}
-
-// handleToolResult processes tool execution results
-func (m *SimpleModel) handleToolResult(msg toolExecutionMsg) {
-	if msg.hasMore {
-		m.statusMsg = "Processing tool results..."
-	}
-}
-
-// continueConversation continues after tool execution
-func (m *SimpleModel) continueConversation() tea.Cmd {
-	if m.currentOperation == "" {
-		m.currentOperation = "Processing tool results"
-	}
-	if m.operationStartedAt.IsZero() {
-		m.operationStartedAt = time.Now()
-	}
-	return tea.Batch(m.processMessage(), loadingTick())
-}
-
-// InitProject generates AGENTS.md for the project
-func (m *SimpleModel) InitProject() tea.Cmd {
-	// Get current directory as root path
-	rootPath := "."
-
-	// Generate AGENTS.md
-	content, err := agentsmd.GenerateAgentsMD(rootPath)
-	if err != nil {
-		errMsg := lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#FF3333")).
-			Render(fmt.Sprintf("Error generating AGENTS.md: %v", err))
-		m.AddDisplayContent(errMsg, "")
-		return nil
-	}
-
-	// Write the file
-	if err := os.WriteFile("AGENTS.md", []byte(content), 0644); err != nil {
-		errMsg := lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#FF3333")).
-			Render(fmt.Sprintf("Error writing AGENTS.md: %v", err))
-		m.AddDisplayContent(errMsg, "")
-		return nil
-	}
-
-	// Show success message
-	successMsg := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#04B575")).
-		Bold(true).
-		Render("✓ Successfully generated AGENTS.md")
-	m.AddDisplayContent(successMsg, "")
-
-	// Show first few lines of the content as preview
-	lines := strings.Split(content, "\n")
-	preview := strings.Join(lines[:min(20, len(lines))], "\n")
-	if len(lines) > 20 {
-		preview += "\n..."
-	}
-
-	previewDisplay := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#626262")).
-		Render(preview)
-
-	previewLines := strings.Split(previewDisplay, "\n")
-	m.displayContent = append(m.displayContent, previewLines...)
-	m.displayContent = append(m.displayContent, "")
-	m.viewportDirty = true
-	m.updateViewportContent()
+func (m *SimpleModel) askForApproval() {
+	m.waitingForApproval = true
+	m.showApprovalDetail = false
+	m.statusMsg = "Approve? [y] once  [s] for this session  [n] reject  [d] details"
 	m.viewport.GotoBottom()
-
-	return nil
 }
 
-// min returns the minimum of two integers
-func min(a, b int) int {
-	if a < b {
-		return a
+// allowPendingForSession remembers the approval of the pending calls.
+func (m *SimpleModel) allowPendingForSession() {
+	style := lipgloss.NewStyle().Foreground(lipgloss.Color("#04B575"))
+	for _, tc := range m.pendingApprovalCalls() {
+		if grant := m.policy.AllowForSession(tc); grant != "" {
+			m.AddDisplayContent(style.Render("✓ Allowed for this session: " + sanitizeForDisplay(grant)))
+		} else if agent.IsEditTool(tc.Function.Name) && m.policy.Mode() == agent.ModeDefault {
+			m.policy.SetMode(agent.ModeAutoEdit)
+			m.AddDisplayContent(style.Render("✓ Edits in the workspace are now accepted (Shift+Tab to change)"))
+		}
 	}
-	return b
 }
 
-// sendCompletionNotification sends a notification when the agent finishes processing
-func (m *SimpleModel) sendCompletionNotification() {
-	// Get the last assistant message for context
-	var lastMessage string
-	for i := len(m.messages) - 1; i >= 0; i-- {
-		if m.messages[i].Role == "assistant" && m.messages[i].Content != "" {
-			lastMessage = m.messages[i].Content
-			break
-		}
+// rejectPendingTools rejects the whole batch and returns control to the user.
+func (m *SimpleModel) rejectPendingTools() {
+	for _, tc := range m.pendingToolCalls {
+		_, msg := agent.RejectTool(tc)
+		m.messages = append(m.messages, msg)
 	}
+	m.pendingToolCalls = nil
+	m.waitingForApproval = false
+	m.statusMsg = "Tool calls rejected"
+	m.AddDisplayContent(lipgloss.NewStyle().
+		Foreground(lipgloss.Color("#FF3333")).
+		Render("✗ Rejected. Tell Ashron what to do instead."), "")
+	m.saveSession()
+}
 
-	// Create notification
-	title := "Ashron Ready"
-	msg := "Your assistant has finished processing"
+const initPrompt = `Create an AGENTS.md file in the working directory, or improve the existing one. It is given to coding agents that work on this repository.
 
-	// Add a preview of the response if available
-	if lastMessage != "" {
-		// Truncate the message for notification
-		preview := lastMessage
-		if len(preview) > 100 {
-			preview = preview[:97] + "..."
+Investigate first: read the README, the build and dependency files, the CI configuration and the main source directories.
+
+Include only what an agent would not find out quickly on its own:
+- the exact commands to build, lint, run all tests and run a single test
+- the architecture that takes reading several files to understand
+- conventions and pitfalls specific to this repository
+
+Keep it short. No generic advice, no file listings, and nothing you did not verify in the repository. Keep correct information that is already in the file.`
+
+// InitProject lets the model write AGENTS.md.
+func (m *SimpleModel) InitProject() tea.Cmd {
+	return m.SendMessage(initPrompt)
+}
+
+// notify returns a command that sends a desktop notification.
+func notify(title, text string) tea.Cmd {
+	text = clipRunes(strings.Join(strings.Fields(sanitizeForDisplay(text)), " "), 100)
+	return func() tea.Msg {
+		if err := beeep.Notify(title, text, ""); err != nil {
+			slog.Debug("Failed to send notification", "error", err)
 		}
-		// Remove newlines for cleaner notification
-		preview = strings.ReplaceAll(preview, "\n", " ")
-		msg = preview
-	}
-
-	// Send the notification
-	if err := beeep.Notify(title, msg, ""); err != nil {
-		slog.Debug("Failed to send completion notification", "error", err)
+		return nil
 	}
 }
 
 func (m *SimpleModel) savePlanIfNeeded(content string) {
-	if m.collaborationMode != "plan" {
+	if m.policy.Mode() != agent.ModePlan {
 		return
 	}
 	if strings.TrimSpace(content) == "" {
@@ -2289,33 +1741,8 @@ func (m *SimpleModel) AddDisplayContent(content ...string) {
 	m.viewport.GotoBottom()
 }
 
-type compactDoneMsg struct {
-	originalCount int
-	compacted     []api.Message
-	err           error
-}
-
-// CompactContext starts an async LLM-based context compaction and returns a
-// tea.Cmd that delivers the result as a compactDoneMsg.
-func (m *SimpleModel) CompactContext() tea.Cmd {
-	originalCount := len(m.messages)
-	pruned := m.contextMgr.Prune(m.messages)
-	// Capture needed state so the goroutine does not close over mutable fields.
-	apiClient := m.apiClient
-	contextMgr := m.contextMgr
-	messages := m.messages
-	spSnapshot := ""
-	if m.scratchpad != nil {
-		spSnapshot = m.scratchpad.Snapshot()
-	}
-
-	return func() tea.Msg {
-		ctx := context.Background()
-		summary, err := apiClient.Summarize(ctx, pruned)
-		if err != nil {
-			return compactDoneMsg{originalCount: originalCount, compacted: pruned, err: err}
-		}
-		compacted := contextMgr.BuildCompacted(summary, messages, spSnapshot)
-		return compactDoneMsg{originalCount: originalCount, compacted: compacted}
-	}
+// Close stops MCP servers and subagents.
+func (m *SimpleModel) Close() {
+	tools.CancelAllRunningSubagents()
+	m.mcp.Close()
 }

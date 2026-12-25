@@ -2,14 +2,15 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-Ashron is a TUI-based AI coding assistant for developers. It provides an interactive terminal interface for AI-assisted programming with OpenAI APIs.
+Ashron is a TUI-based AI coding assistant for developers. It provides an interactive terminal interface for AI-assisted programming with OpenAI and any OpenAI-compatible API.
 
 ## Features
 
 - **Beautiful TUI Interface** - Built with Bubble Tea framework for a smooth terminal experience
 - **Startup Build Info** - Shows version/commit/build date in the startup header
 - **Streaming Chat** - Real-time streaming responses for natural conversation flow
-- **Tool System** - Execute commands, read/write files directly from the chat
+- **Coding Agent** - Searches, reads and edits files and runs commands until the task is done; every edit is shown as a diff
+- **Headless Mode** - `ashron -p "..."` runs one prompt without the TUI, for scripts and CI
 - **Custom Slash Commands** - Add your own `/name` commands from local markdown templates
 - **Long Paste Compaction** - Large pasted user input is automatically compacted in TUI display with omission markers
 - **Context Management** - Smart context compaction with `/compact` command
@@ -18,7 +19,7 @@ Ashron is a TUI-based AI coding assistant for developers. It provides an interac
 - **Safety First** - Tool approval system with danger hints and detail toggle
 - **AGENTS.md** - [AGENTS.md](https://agents.md) supported.
 - **ACP Support** - Run as an [Agent Client Protocol](https://agentclientprotocol.com/) server for JetBrains IDE and Zed integration
-- **MCP Client Support** - Call tools on external [Model Context Protocol](https://modelcontextprotocol.io/) servers
+- **MCP Client Support** - The model can use the tools of external [Model Context Protocol](https://modelcontextprotocol.io/) servers (stdio and HTTP)
 
 ## Installation
 
@@ -56,16 +57,12 @@ ashron
 3. Start chatting! Try:
 ```
 > Help me write a function to calculate fibonacci numbers
-> Read the contents of main.go
-> Execute ls -la
+> The tests in internal/foo fail. Find out why and fix it
 ```
 
 ## Configuration
 
-Ashron loads configuration from the platform-standard config directory:
-
-- **Linux**: `$XDG_CONFIG_HOME/ashron/ashron.yaml` (defaults to `~/.config/ashron/ashron.yaml`)
-- **macOS**: `~/Library/Application Support/ashron/ashron.yaml`
+Ashron loads its configuration from `$XDG_CONFIG_HOME/ashron/ashron.yaml` (defaults to `~/.config/ashron/ashron.yaml`).
 
 If no config file is found, a default one is created automatically.
 
@@ -75,27 +72,25 @@ If no config file is found, a default one is created automatically.
 # Active provider and model
 default:
   provider: openai
-  model: gpt4
+  model: gpt-6.2-sol
 
 # Provider definitions
 providers:
   openai:
-    type: openai-compat
+    type: openai-responses   # OpenAI itself (/v1/responses)
     base_url: https://api.openai.com/v1
-    # api_key: YOUR_API_KEY_HERE  (or use OPENAI_API_KEY env var)
-    timeout: 5m
+    # api_key: ${MY_OPENAI_KEY}  (or use the OPENAI_API_KEY env var)
+    timeout: 5m               # longest silence before a request is given up
     models:
-      gpt4:
-        model: gpt-4-turbo-preview
-        temperature: 0.7
-      gpt-4.1:
-        model: gpt-4.1
-        temperature: 0.7
+      gpt-6.2-sol:
+        model: gpt-6.2-sol
+        # reasoning_effort: high
+        # max_output_tokens: 32000
         context:
-          max_tokens: 32768
+          max_tokens: 200000  # context window to use
   # Example: local llama.cpp / vLLM server with sampling parameters
   local:
-    type: openai-compat
+    type: openai-compat      # any server with an OpenAI-compatible /chat/completions
     base_url: http://localhost:8080/v1
     api_key: dummy
     models:
@@ -116,23 +111,30 @@ tools:
     - read_file
     - read_skill
     - list_directory
-    - list_tools
+    - get_diagnostics
+    - mcp__github__get_*      # MCP tools; * matches anything
   auto_approve_commands:
-    - /^git add .*$/
+    - /^git (status|diff|log|show)( .*)?$/
   max_output_size: 50000
   command_timeout: 10m
   sandbox_mode: auto # auto|off
 
 # Default Context Management
 default_context:
-  max_messages: 50
-  max_tokens: 65535
-  compaction_ratio: 0.5
+  max_messages: 500
+  max_tokens: 65535       # match this to your model
+  compaction_ratio: 0.8   # compact when this much of max_tokens is used
   auto_compact: true
 
 # Enable debug logs to $XDG_DATA_HOME/ashron/logs/
 debug: false
 ```
+
+`${NAME}` in `api_key` and in the `env`, `headers` and `url` of MCP servers is replaced with that environment variable.
+
+Each part of a command such as `git add . && make` has to match `auto_approve_commands` on its own. Commands with substitutions (`$(...)`) or redirections always ask.
+
+> **Upgrading:** config files created by older versions contain `max_messages: 50`, `compaction_ratio: 0.5` and the retired model `gpt-4-turbo-preview`. Ashron does not change your file, so please update these values by hand.
 
 ## Commands
 
@@ -146,22 +148,23 @@ debug: false
 - `/status` - Show runtime status (model, approvals, sandbox, cwd)
 - `/sessions [list|resume <id>|delete <id>]` - Manage persisted sessions
 - `/tools` - Show tools and approval policy
+- `/mcp [reconnect]` - Show the MCP servers and their tools, or connect to them again
 - `/skills` - List locally available skills (`$XDG_CONFIG_HOME/ashron/skills`, `~/.config/ashron/skills`)
 - `/commands` - List discovered custom slash commands
 - `/model [name]` - Show available models or switch to a different model
 - `/commit` - Generate and commit a git commit message
-- `/init` - Generate AGENTS.md for the current project
+- `/init` - Let the model study the project and write AGENTS.md
 - `/quit`, `/exit` - Exit application
 
 ### Keyboard Shortcuts
 
 - `Enter` - Send message
-- `Shift+Tab` - Toggle collaboration mode (`Default` / `Plan`)
+- `Shift+Tab` - Toggle collaboration mode (`Default` / `Accept edits` / `Plan`)
 - `Ctrl+J` - Insert new line in input
-- `Esc` - Cancel current API request (while processing) / close command completion
+- `Esc` - Stop the current request or command / reject pending tool calls / close command completion
 - `Ctrl+C` - Cancel all running operations (API + subagents) or exit
-- `Ctrl+P` / `Ctrl+N` - Scroll up / down
-- `y` / `s` / `n` / `d` - Approve once / approve and remember scope in session / cancel / toggle details for pending tool calls
+- `Ctrl+P` / `Ctrl+N`, `PgUp` / `PgDn` - Scroll
+- `y` / `s` / `n` / `d` - Approve once / approve and remember for this session / reject / toggle details for pending tool calls
 - `Tab` / `Up` / `Down` - Navigate command completion
 
 In `Plan` mode, assistant responses are automatically saved under `~/.local/share/ashron/plans/` (or `$XDG_DATA_HOME/ashron/plans`).
@@ -171,17 +174,22 @@ On startup (when sessions exist), Ashron shows an interactive session picker so 
 ## Available Tools
 
 ### File Operations
-- **read_file** - Read contents of a file
+- **find_files** - Find files by glob, respecting `.gitignore`
+- **grep_files** - Search file contents by regular expression, respecting `.gitignore`
+- **read_file** - Read a file, or a range of lines of a long one
 - **read_skill** - Read full `SKILL.md` content for an installed skill by name
 - **write_file** - Write content with change summary (`lines old->new, +/ -`), atomic apply, and overwrite backup
-- **search_and_replace** - Replace all literal matches in a file with backup
+- **search_and_replace** - Replace a unique piece of text (or all matches with `replace_all`) with backup
 - **replace_range** - Replace a specific 1-based line range in a file with backup
 - **list_directory** - List files in a directory
 
 ### Command Execution
-- **execute_command** - Execute shell commands with timeout protection and OS sandboxing (`sandbox-exec` on macOS, `bwrap` on Linux)
+- **execute_command** - Execute shell commands with timeout, cancellation and OS sandboxing (`sandbox-exec` on macOS, `bwrap` on Linux)
 
 ### Subagent
+
+Subagents can search, read and run auto-approved commands. They cannot edit files.
+
 - **spawn_subagent** - Start a background subagent with an initial prompt
 - **send_subagent_input** - Send additional input to an existing subagent
 - **wait_subagent** - Wait for subagent completion and retrieve current result
@@ -207,8 +215,6 @@ description: Short plain-text description of when this skill should be used.
 `name` must be lowercase kebab-case (`[a-z0-9-]`, max 64 chars). Invalid skills are ignored.
 
 At startup, discovered skill `name`/`description` metadata is injected into the system prompt.
-
-When running `/init`, generated `AGENTS.md` now includes a `Skills` section listing discovered skills and their `SKILL.md` paths.
 
 ## Custom Slash Commands
 
@@ -273,6 +279,7 @@ Arguments support shell-like quoting in slash commands, e.g.:
     - `/` is mounted read-only inside sandbox
     - `working_dir` is bind-mounted writable
     - `/tmp` and `/var/tmp` are isolated tmpfs
+    - Go, npm, pip and other caches are redirected to `~/.cache/ashron/sandbox`, which is writable
 
 Behavior and configuration:
 
@@ -285,9 +292,10 @@ Behavior and configuration:
 
 ### Workspace Filesystem Boundary
 
-File tools (`read_file`, `list_directory`, `write_file`, `search_and_replace`, `replace_range`) are allowed by default only under the current workspace directory.
+File tools (`read_file`, `list_directory`, `find_files`, `grep_files`, `write_file`, `search_and_replace`, `replace_range`) are allowed by default only under the current workspace directory.
 
-- Access outside workspace requires explicit approval.
+- Access outside workspace, also through a symbolic link, requires explicit approval.
+- Edits below `.git` always require approval.
 - In the approval prompt:
   - `y`: approve once
   - `s`: approve and remember the path scope for the current session
@@ -340,36 +348,47 @@ Then restart your JetBrains IDE. Ashron will appear in the AI Chat agent list.
 ### How It Works
 
 - Communicates via JSON-RPC 2.0 over stdin/stdout
+- Connects to the MCP servers from the editor as well as those in `ashron.yaml`
 - Supports `initialize`, `session/new`, `session/prompt`, `session/cancel`
 - Streams responses via `session/update` notifications
-- Uses the same tool approval rules as the TUI (auto-approves safe tools, asks client permission for dangerous ones via `session/request_permission`)
+- Uses the same agent and approval rules as the TUI (auto-approves safe tools, asks client permission for dangerous ones via `session/request_permission`)
 - Markdown theme can be configured via `GLAMOUR_STYLE` env var (`dark` by default, set `light` for light terminals)
 
 ## MCP (Model Context Protocol) Integration
 
-Ashron can call tools provided by external MCP servers through the built-in `mcp_call` tool.
-
-### Configure MCP Servers
+The tools of the configured MCP servers are offered to the model next to the built-in ones, under the name `mcp__<server>__<tool>`. Just ask for what you need.
 
 ```yaml
 mcp_servers:
+  # Local server, started by Ashron and spoken to over stdio
   filesystem:
     command: npx
-    args:
-      - -y
-      - "@modelcontextprotocol/server-filesystem"
-      - "."
-    startup_timeout: 15s
-    call_timeout: 30s
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "."]
+    # env: {API_TOKEN: "${MY_TOKEN}"}
+    # working_dir: /path
+    startup_timeout: 30s
+    call_timeout: 2m
+  # Remote server (streamable HTTP)
+  remote:
+    url: https://example.com/mcp
+    headers:
+      Authorization: Bearer ${EXAMPLE_TOKEN}
 ```
 
-### Use From Chat
+- `/mcp` shows the state, errors and tools of each server. `/mcp reconnect` starts them again.
+- MCP tools ask for approval, unless `auto_approve_tools` lists them (`mcp__filesystem__read_*`) or you allow one for the session.
+- MCP servers run outside the sandbox with your permissions, so only configure servers you trust.
+- OAuth login and the old HTTP+SSE transport are not supported.
 
-Ask Ashron to run `mcp_call` with:
+## Headless Mode
 
-- `server`: configured server name
-- `tool`: remote MCP tool name
-- `arguments`: JSON object for that tool
+```bash
+ashron -p "Explain what this repository does"
+ashron -p "Fix the failing test" --auto-edit
+git diff | ashron -p -
+```
+
+The answer goes to stdout and the progress to stderr. Nobody can approve anything in this mode, so only these run: what the config approves automatically and, with `--auto-edit`, edits inside the working directory. The session can be continued with `--resume <id>`, in the TUI or with another `-p`.
 
 ## Command Line Options
 
@@ -377,7 +396,7 @@ Ask Ashron to run `mcp_call` with:
 ashron [options]
 
 Options:
-  --api-key string   OpenAI API key (overrides config) [$OPENAI_API_KEY]
+  --api-key string   API key for the active provider (overrides config)
   --model string     Model to use (overrides config)
   --base-url string  API base URL (overrides config)
   --log string       Path to log file for debugging
@@ -385,6 +404,9 @@ Options:
   --yolo             Disable sandbox and require no tool approvals (dangerous)
   --resume string    Resume a previous session by ID
   --pick             Show interactive session picker to resume a previous session
+  -p, --print PROMPT Run one prompt without the TUI (- reads it from stdin)
+  --auto-edit        With --print: allow file edits inside the working directory
+  --max-turns int    With --print: maximum number of model requests (default 100)
   --acp              Run as an ACP server over stdin/stdout (for IDE integration)
   --version          Show version information
   --help             Show help message
@@ -392,7 +414,7 @@ Options:
 
 ## Environment Variables
 
-- `OPENAI_API_KEY` - OpenAI API key (also configurable via `--api-key`)
+- `OPENAI_API_KEY` - Used for the provider named `openai` and for `https://api.openai.com/`, never for other providers
 - `XDG_CONFIG_HOME` - Override the base config directory (Linux)
 
 When debug logging is enabled (`--debug` or `debug: true`), Ashron writes both execution logs and API communication logs (request/response metadata and streaming lines) to `$XDG_DATA_HOME/ashron/logs/` (or `~/.local/share/ashron/logs/`).
@@ -401,7 +423,7 @@ When debug logging is enabled (`--debug` or `debug: true`), Ashron writes both e
 
 ### Prerequisites
 
-- Go 1.24 or higher
+- Go 1.25.0 or higher
 - [mise](https://mise.jdx.dev/) (recommended, for pinned tool versions)
 - lefthook (for git hooks)
 
@@ -437,15 +459,15 @@ go build -o ashron ./cmd/ashron
 ashron/
 ├── cmd/ashron/          # Application entry point
 ├── internal/
+│   ├── agent/          # The agent loop, approval policy and system prompt, shared by all front ends
 │   ├── acp/            # ACP server (Agent Client Protocol, JSON-RPC 2.0 over stdio)
-│   ├── mcp/            # MCP client transport and tool invocation
+│   ├── mcp/            # MCP client
 │   ├── api/            # OpenAI API client
 │   ├── config/         # Configuration management
 │   ├── context/        # Context management & compaction
 │   ├── customcmd/      # Custom slash command discovery and template expansion
 │   ├── tools/          # Tool execution system
 │   └── tui/            # Terminal UI components
-├── configs/            # Default configuration
 └── .github/workflows/  # CI/CD configuration
 ```
 
@@ -474,7 +496,7 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 - [x] Multiple conversation sessions
 - [x] Conversation history persistence
 - [x] ACP (Agent Client Protocol) support for JetBrains/Zed
-- [x] MCP support (external server calls via `mcp_call`)
+- [x] MCP support
 - [ ] Theme customization
 - [ ] Image/file upload support
 

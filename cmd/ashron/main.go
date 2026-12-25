@@ -1,20 +1,30 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"log/slog"
 	"os"
+	"os/signal"
+	"strings"
+	"syscall"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/alecthomas/kong"
 
 	"github.com/tokuhirom/ashron/internal/acp"
+	"github.com/tokuhirom/ashron/internal/agent"
 	"github.com/tokuhirom/ashron/internal/api"
 	"github.com/tokuhirom/ashron/internal/config"
 	"github.com/tokuhirom/ashron/internal/logger"
+	"github.com/tokuhirom/ashron/internal/mcp"
 	"github.com/tokuhirom/ashron/internal/session"
+	"github.com/tokuhirom/ashron/internal/skills"
+	"github.com/tokuhirom/ashron/internal/tools"
 	"github.com/tokuhirom/ashron/internal/tui"
 )
 
@@ -25,7 +35,7 @@ var (
 )
 
 var cli struct {
-	APIKey  string `help:"OpenAI API key (overrides config)" env:"OPENAI_API_KEY" name:"api-key"`
+	APIKey  string `help:"API key for the active provider (overrides config)" name:"api-key"`
 	Model   string `help:"Model to use (overrides config)"`
 	BaseURL string `help:"API base URL (overrides config)" name:"base-url"`
 	Log     string `help:"Path to log file for debugging"`
@@ -33,6 +43,10 @@ var cli struct {
 	Yolo    bool   `help:"Disable sandbox and require no tool approvals (dangerous)"`
 	Resume  string `help:"Resume a previous session by ID" name:"resume"`
 	Pick    bool   `help:"Show interactive session picker to resume a previous session" name:"pick"`
+
+	Print    string `help:"Run one prompt without the TUI and print the answer. Use - to read the prompt from stdin" short:"p" placeholder:"PROMPT"`
+	AutoEdit bool   `help:"With --print: allow file edits inside the working directory" name:"auto-edit"`
+	MaxTurns int    `help:"With --print: maximum number of model requests" name:"max-turns" default:"100"`
 
 	Acp bool `help:"Run as an ACP (Agent Client Protocol) server over stdin/stdout" name:"acp"`
 
@@ -114,7 +128,7 @@ func main() {
 			log.Fatalf("ACP: failed to get context config: %v", err)
 		}
 		apiClient := api.NewClient(providerCfg, modelCfg, activeCtx)
-		acpServer := acp.NewServer(cfg, apiClient, version)
+		acpServer := acp.NewServer(cfg, apiClient, activeCtx, version)
 		if err := acpServer.Run(); err != nil {
 			log.Fatalf("ACP server error: %v", err)
 		}
@@ -149,6 +163,15 @@ func main() {
 		}
 	}
 
+	if cli.Print != "" {
+		if err := runPrint(cfg, sess); err != nil {
+			fmt.Fprintf(os.Stderr, "ashron: %v\n", err)
+			logger.Close()
+			os.Exit(1)
+		}
+		return
+	}
+
 	// Create the simple TUI model (streaming mode)
 	tuiModel, err := tui.NewSimpleModel(cfg, sess)
 	if err != nil {
@@ -159,6 +182,7 @@ func main() {
 
 	// Run the program
 	finalModel, err := p.Run()
+	tuiModel.Close()
 	if err != nil {
 		fmt.Printf("Error running application: %v\n", err)
 		os.Exit(1)
@@ -174,4 +198,76 @@ func main() {
 
 func loadConfig() (*config.Config, error) {
 	return config.Load()
+}
+
+// runPrint handles --print.
+func runPrint(cfg *config.Config, sess *session.Session) error {
+	prompt := cli.Print
+	if prompt == "-" {
+		data, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return fmt.Errorf("read prompt: %w", err)
+		}
+		prompt = string(data)
+	}
+	if strings.TrimSpace(prompt) == "" {
+		return errors.New("the prompt is empty")
+	}
+
+	provName, provCfg, err := cfg.ActiveProvider()
+	if err != nil {
+		return err
+	}
+	modelName, modelCfg, err := cfg.ActiveModel()
+	if err != nil {
+		return err
+	}
+	ctxCfg, err := cfg.ActiveContext()
+	if err != nil {
+		return err
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	servers := mcp.NewManager(cfg.MCPServers, version)
+	defer servers.Close()
+	defer tools.CancelAllRunningSubagents()
+
+	scratchpad := tools.NewScratchpad()
+	policy := agent.NewPolicy(&cfg.Tools, cwd)
+	if cli.AutoEdit {
+		policy.SetMode(agent.ModeAutoEdit)
+	}
+	ag := agent.New(api.NewClient(provCfg, modelCfg, ctxCfg), ctxCfg,
+		tools.NewExecutor(&cfg.Tools, tools.NewResultStore(), servers), policy, scratchpad)
+	ag.MaxTurns = cli.MaxTurns
+	tools.ConfigureScratchpad(scratchpad)
+	tools.ConfigureSubagentRuntime(ag.SubagentRunner(&cfg.Tools))
+
+	var messages []api.Message
+	if sess != nil {
+		messages = sess.Messages
+	} else {
+		sess = session.New(provName, modelName)
+		messages = []api.Message{api.NewSystemMessage(agent.SystemPrompt(&cfg.Tools, skills.Discover()))}
+	}
+	messages, runErr := ag.RunHeadless(ctx, append(messages, api.NewUserMessage(prompt)), os.Stdout, os.Stderr)
+
+	for _, st := range servers.Status() {
+		if st.State == "failed" {
+			fmt.Fprintf(os.Stderr, "! MCP server %s: %s\n", st.Name, st.Error)
+		}
+	}
+	sess.Messages = messages
+	if err := sess.Save(); err != nil {
+		slog.Warn("Failed to save session", "error", err)
+	} else {
+		fmt.Fprintf(os.Stderr, "session: %s\n", sess.ID)
+	}
+	return runErr
 }
