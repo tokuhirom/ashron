@@ -423,7 +423,7 @@ When debug logging is enabled (`--debug` or `debug: true`), Ashron writes both e
 
 ### Prerequisites
 
-- Go 1.25.0 or higher
+- Go 1.26 or higher
 - [mise](https://mise.jdx.dev/) (recommended, for pinned tool versions)
 - lefthook (for git hooks)
 
