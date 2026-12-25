@@ -2,41 +2,27 @@
 
 ## 1. 現在の ashron の実装状況
 
-### 1.1 コンテキスト管理フロー
+> 2 章以降は実装前の調査メモです。そこで「現状」と書かれている内容は当時のもので、現在の実装はこの章のとおりです。
 
 ```
-User Input
-  -> addUserMessage()
-  -> NeedsCompaction() チェック
-     -> true の場合:
-        1. Prune() - 古いツール出力を200バイトに切り詰め
-        2. Summarize() - LLMでサマリー生成
-        3. BuildCompacted() - system messages + summary + 直近20メッセージで再構築
-  -> stubOldToolResults() - 古いツール結果を "[stored: use get_tool_result...]" に置換
-  -> SelectBuiltinTools() - プロンプトキーワードに基づくツール動的選択
-  -> StreamChatCompletionWithTools() - API送信
-  -> ツール実行
-     -> ResultStore.Store(id, output) - フル結果を保存
-     -> CompactToolResultForHistory() - 履歴用にコンパクト化
-  -> continueConversation() - 次のターンへ
+Agent.Turn (internal/agent/agent.go)
+  -> fitContext()
+     -> 使用量（会話 + ツール定義の推定）が閾値に近づいたら Prune(): 古いツール出力を短縮
+     -> それでも閾値を超えていれば Compact(): LLM の要約 + 直近のメッセージで再構築
+  -> NormalizeMessages(): ツール呼び出しと結果の対応を保証
+  -> 送信。コンテキスト長超過エラーなら Compact() して再送
 ```
 
-### 1.2 現在の設定
+- 要約後も、最新のユーザーの依頼、直近のやり取り、スクラッチパッドは残る。
+- 短縮したツール結果の全文は `get_tool_result` で取り出せる（同じセッションの間）。
+- ツールは常に全部をモデルに渡す。以前のキーワードによる選択は、必要な編集ツールを隠すことがあったため廃止した。
 
 | 設定 | 説明 |
 |------|------|
-| `MaxMessages` | メッセージ数上限 |
-| `MaxTokens` | トークン数上限 |
-| `CompactionRatio` | compaction発動の閾値比率 |
-| `AutoCompact` | 自動compactionの有効/無効 |
-
-### 1.3 既存の最適化
-
-- **ツール結果スタブ化**: 古いツール結果を `get_tool_result` で取得可能なスタブに置換（observation masking の一種）
-- **ツール出力のコンパクト化**: ツール種別ごとに異なる上限（デフォルト4000B、read_file: 8000B、execute_command: 6000B）。超過時は head 75% + tail 25% で切り詰め
-- **動的ツール選択**: プロンプトのキーワードに基づき必要なツールだけを選択し、ツール定義のトークンを削減
-- **サブエージェント分離**: 各サブエージェントは独立したコンテキストウィンドウを持つ
-- **永続メモリ**: global/project スコープの永続メモリでセッション間の情報保持
+| `max_tokens` | 使ってよいコンテキストの大きさ。モデルに合わせる |
+| `compaction_ratio` | 要約を始める使用率（既定 0.8） |
+| `max_messages` | メッセージ数の上限（既定 500） |
+| `auto_compact` | 自動圧縮の有効/無効 |
 
 ---
 
