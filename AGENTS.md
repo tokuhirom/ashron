@@ -46,6 +46,7 @@ go test ./internal/api/ -run TestIntegration -v -timeout 10m
 - Use `slog` for structured logging
 - OpenAI-compatible API via `internal/api` package
 - Tools defined in `internal/tools/tool_info.go`
+- Tools that edit files must be listed in `fileEditTools` in `internal/tools/executor.go`, in `Policy.ExternalAccess` and in `PreviewEdit`
 - When adding a new tool, also add its TUI summary in `toolCallSummaryLines()` in `internal/tui/stream_simple.go`
 - Approval rules (including which tools are harmless or edit files) in `internal/agent/policy.go`
 - Config in YAML: `~/.config/ashron/ashron.yaml`
@@ -59,5 +60,5 @@ go test ./internal/api/ -run TestIntegration -v -timeout 10m
 - `internal/tools/` — Tool definitions and execution
 - `internal/context/` — Context management with staged compaction
 - `internal/config/` — YAML config loading
-- `internal/subagent/` — Subagent spawning
+- `internal/subagent/` — Subagent definitions (`.ashron/agents/*.md`) and lifecycle; how they run is in `internal/agent/subagent.go`
 - `internal/mcp/` — MCP client (official Go SDK); its tools are named `mcp__<server>__<tool>`

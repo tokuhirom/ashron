@@ -74,6 +74,9 @@
 - [x] サブエージェントシステム
   - `spawn_subagent` / `wait_subagent` / `list_subagents` / `get_subagent_log` / `close_subagent`
   - TUI上でサブエージェント進捗表示
+  - ファイルを編集できる `worker`、承認の中継、`.ashron/agents/*.md` による独自定義とモデル指定
+
+- [x] バックグラウンド実行（`execute_command` の `background`、`command_output`、`stop_command`）と ToDo リスト
 
 - [x] 段階的コンテキスト圧縮
   - 80%で軽量プルーニング、90%でLLM要約

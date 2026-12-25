@@ -19,6 +19,7 @@ Ashron is a TUI-based AI coding assistant for developers. It provides an interac
 - **Safety First** - Tool approval system with danger hints and detail toggle
 - **AGENTS.md** - [AGENTS.md](https://agents.md) supported.
 - **ACP Support** - Run as an [Agent Client Protocol](https://agentclientprotocol.com/) server for JetBrains IDE and Zed integration
+- **Subagents** - Research and self-contained changes run in parallel, each with its own context window; define your own kinds of agents
 - **MCP Client Support** - The model can use the tools of external [Model Context Protocol](https://modelcontextprotocol.io/) servers (stdio and HTTP)
 
 ## Installation
@@ -149,6 +150,7 @@ Each part of a command such as `git add . && make` has to match `auto_approve_co
 - `/sessions [list|resume <id>|delete <id>]` - Manage persisted sessions
 - `/tools` - Show tools and approval policy
 - `/mcp [reconnect]` - Show the MCP servers and their tools, or connect to them again
+- `/agents` - List the kinds of subagents and those of this session
 - `/skills` - List locally available skills (`$XDG_CONFIG_HOME/ashron/skills`, `~/.config/ashron/skills`)
 - `/commands` - List discovered custom slash commands
 - `/model [name]` - Show available models or switch to a different model
@@ -165,6 +167,7 @@ Each part of a command such as `git add . && make` has to match `auto_approve_co
 - `Ctrl+C` - Cancel all running operations (API + subagents) or exit
 - `Ctrl+P` / `Ctrl+N`, `PgUp` / `PgDn` - Scroll
 - `y` / `s` / `n` / `d` - Approve once / approve and remember for this session / reject / toggle details for pending tool calls
+- `Ctrl+Y` / `Ctrl+S` / `Ctrl+R` - Approve once / allow for this session / reject a tool call of a subagent
 - `Tab` / `Up` / `Down` - Navigate command completion
 
 In `Plan` mode, assistant responses are automatically saved under `~/.local/share/ashron/plans/` (or `$XDG_DATA_HOME/ashron/plans`).
@@ -180,21 +183,50 @@ On startup (when sessions exist), Ashron shows an interactive session picker so 
 - **read_skill** - Read full `SKILL.md` content for an installed skill by name
 - **write_file** - Write content with change summary (`lines old->new, +/ -`), atomic apply, and overwrite backup
 - **search_and_replace** - Replace a unique piece of text (or all matches with `replace_all`) with backup
+- **multi_edit** - Make several replacements in one file, all or none
 - **replace_range** - Replace a specific 1-based line range in a file with backup
 - **list_directory** - List files in a directory
 
 ### Command Execution
 - **execute_command** - Execute shell commands with timeout, cancellation and OS sandboxing (`sandbox-exec` on macOS, `bwrap` on Linux)
 
+- **command_output**, **stop_command** - Read and stop commands that `execute_command` started in the background, such as a development server
+
+### Planning
+- **update_todos** - Keep a todo list of the task, shown in the TUI and as the plan in ACP editors
+
 ### Subagent
 
-Subagents can search, read and run auto-approved commands. They cannot edit files.
+See [Subagents](#subagents).
 
-- **spawn_subagent** - Start a background subagent with an initial prompt
+- **spawn_subagent** - Start a background subagent of a given kind
 - **send_subagent_input** - Send additional input to an existing subagent
-- **wait_subagent** - Wait for subagent completion and retrieve current result
+- **wait_subagent** - Wait for one or more subagents and get their reports
 - **list_subagents** - List subagents and their status
 - **close_subagent** - Close a subagent and release resources
+
+## Subagents
+
+The model starts subagents for work that would fill up its own context or can run in parallel. Up to six run at the same time. You can also ask for them, e.g. "let two subagents look into the API and the UI".
+
+| Agent | Can edit files | Purpose |
+| --- | --- | --- |
+| `explore` (default) | No | Investigate and report |
+| `worker` | Yes | Carry out a self-contained change and verify it |
+
+Subagents are bound by the same approval rules as the main agent. When one needs approval, the TUI shows its request above the input, and you answer with `Ctrl+Y`, `Ctrl+S` or `Ctrl+R`. In headless mode such calls are rejected.
+
+Define your own agents, or replace the built-in ones, in `.ashron/agents/<name>.md` (project) or `$XDG_CONFIG_HOME/ashron/agents/<name>.md` (user):
+
+```md
+---
+description: Reviews a change for bugs. Tell it which files or commits to look at.
+model: small            # optional: a model name from ashron.yaml
+edit: false             # optional: allow the file editing tools
+tools: [read_file, grep_files, find_files, execute_command, "mcp__github__get_*"]  # optional
+---
+You are a strict reviewer. Report only real bugs, with path:line.
+```
 
 ## Skills
 
@@ -466,6 +498,7 @@ ashron/
 │   ├── config/         # Configuration management
 │   ├── context/        # Context management & compaction
 │   ├── customcmd/      # Custom slash command discovery and template expansion
+│   ├── subagent/       # Subagent definitions and lifecycle
 │   ├── tools/          # Tool execution system
 │   └── tui/            # Terminal UI components
 └── .github/workflows/  # CI/CD configuration
