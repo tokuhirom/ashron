@@ -359,6 +359,7 @@ func (m *SimpleModel) Init() tea.Cmd {
 		m.spinner.Tick,
 		subagentTick(),
 		m.nextSubagentRequest(),
+		checkMCPLogins(m.mcp),
 	)
 }
 
@@ -634,6 +635,17 @@ func (m *SimpleModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case mcpStatusMsg:
 		m.showMCPStatus(msg.servers)
+		return m, nil
+
+	case mcpLoginNeededMsg:
+		m.showMCPLoginNeeded(msg.servers)
+		return m, nil
+
+	case mcpLoginMsg:
+		return m, m.showMCPLogin(msg)
+
+	case mcpLoginDoneMsg:
+		m.showMCPLoginDone(msg)
 		return m, nil
 
 	case shellCmdMsg:

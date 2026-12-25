@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -52,6 +53,9 @@ var cli struct {
 	JSON     bool     `help:"With --print: write one JSON object per line for every message, tool call and the result" name:"json"`
 	AutoEdit bool     `help:"With --print: allow file edits inside the working directory" name:"auto-edit"`
 	MaxTurns int      `help:"With --print: maximum number of model requests" name:"max-turns" default:"100"`
+
+	MCPLogin  string `help:"Log in to a remote MCP server of the config file with the browser, and exit" name:"mcp-login" placeholder:"SERVER"`
+	MCPLogout string `help:"Forget the login to an MCP server, and exit" name:"mcp-logout" placeholder:"SERVER"`
 
 	Acp bool `help:"Run as an ACP (Agent Client Protocol) server over stdin/stdout" name:"acp"`
 
@@ -117,6 +121,15 @@ func main() {
 
 	slog.Info("Starting Ashron", "version", version, "commit", commit)
 	tui.SetBuildInfo(version, commit, date)
+
+	if cli.MCPLogin != "" || cli.MCPLogout != "" {
+		if err := runMCPAuth(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "ashron: %v\n", err)
+			logger.Close()
+			os.Exit(1)
+		}
+		return
+	}
 
 	// ACP server mode: communicate with an editor via JSON-RPC 2.0 over stdin/stdout.
 	if cli.Acp {
@@ -211,6 +224,36 @@ func main() {
 
 func loadConfig() (*config.Config, error) {
 	return config.Load()
+}
+
+// runMCPAuth handles --mcp-login and --mcp-logout.
+func runMCPAuth(cfg *config.Config) error {
+	name := cmp.Or(cli.MCPLogin, cli.MCPLogout)
+	server, ok := cfg.MCPServers[name]
+	if !ok {
+		return fmt.Errorf("no MCP server named %q is configured", name)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	servers := mcp.NewManager(map[string]config.MCPServerConfig{name: server}, version)
+	defer servers.Close()
+
+	if cli.MCPLogin == "" {
+		if err := servers.Logout(ctx, name); err != nil {
+			return err
+		}
+		fmt.Printf("Logged out of %s\n", name)
+		return nil
+	}
+	err := servers.Login(ctx, name, func(url string) {
+		fmt.Printf("Log in to %s in your browser. If it did not open, go to:\n%s\n", name, url)
+		mcp.OpenBrowser(url)
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Logged in to %s, %d tools\n", name, len(servers.Status()[0].Tools))
+	return nil
 }
 
 const maxAttachedText = 200_000 // bytes
@@ -317,7 +360,7 @@ func runPrint(cfg *config.Config, sess *session.Session) error {
 	}
 
 	for _, st := range servers.Status() {
-		if st.State == "failed" {
+		if st.State == mcp.StateFailed || st.State == mcp.StateNeedsLogin {
 			fmt.Fprintf(os.Stderr, "! MCP server %s: %s\n", st.Name, st.Error)
 		}
 	}

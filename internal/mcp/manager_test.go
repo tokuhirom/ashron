@@ -113,7 +113,7 @@ func TestHTTPServerWithHeaders(t *testing.T) {
 
 	m := newTestManager(t, map[string]config.MCPServerConfig{
 		"ok":  {URL: srv.URL, Headers: map[string]string{"Authorization": "Bearer token"}},
-		"bad": {URL: srv.URL},
+		"bad": {URL: srv.URL, Headers: map[string]string{"Authorization": "Bearer wrong"}},
 	})
 	if defs := m.Tools(t.Context()); len(defs) != 1 {
 		t.Fatalf("tools = %+v, status = %+v", defs, m.Status())

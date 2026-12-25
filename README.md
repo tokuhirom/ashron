@@ -23,7 +23,7 @@ Ashron is a TUI-based AI coding assistant for developers. It provides an interac
 - **AGENTS.md** - [AGENTS.md](https://agents.md) supported.
 - **ACP Support** - Run as an [Agent Client Protocol](https://agentclientprotocol.com/) server for JetBrains IDE and Zed integration
 - **Subagents** - Research and self-contained changes run in parallel, each with its own context window; define your own kinds of agents
-- **MCP Client Support** - The model can use the tools of external [Model Context Protocol](https://modelcontextprotocol.io/) servers (stdio and HTTP)
+- **MCP Client Support** - The model can use the tools of external [Model Context Protocol](https://modelcontextprotocol.io/) servers (stdio and HTTP, with OAuth login)
 
 ## Installation
 
@@ -164,7 +164,7 @@ Each part of a command such as `git add . && make` has to match `auto_approve_co
 - `/status` - Show runtime status (model, approvals, sandbox, cwd)
 - `/sessions [list|resume <id>|delete <id>]` - Manage persisted sessions
 - `/tools` - Show tools and approval policy
-- `/mcp [reconnect]` - Show the MCP servers and their tools, or connect to them again
+- `/mcp [reconnect|login <server>|logout <server>]` - Show the MCP servers and their tools, connect to them again, or [log in](#mcp-login)
 - `/agents` - List the kinds of subagents and those of this session
 - `/skills` - List locally available skills (see [Skills](#skills))
 - `/commands` - List discovered custom slash commands
@@ -482,7 +482,27 @@ mcp_servers:
 - `/mcp` shows the state, errors and tools of each server. `/mcp reconnect` starts them again.
 - MCP tools ask for approval, unless `auto_approve_tools` lists them (`mcp__filesystem__read_*`) or you allow one for the session.
 - MCP servers run outside the sandbox with your permissions, so only configure servers you trust.
-- OAuth login and the old HTTP+SSE transport are not supported.
+- The old HTTP+SSE transport is not supported.
+
+### MCP Login
+
+Remote servers that need a login (OAuth) only take their `url`. `/mcp` shows them as `needs login`. Log in with `/mcp login <server>`, or with `ashron --mcp-login <server>` before using `-p` or ACP. Ashron opens your browser, and refreshes the login by itself afterwards. `/mcp logout <server>` or `--mcp-logout` deletes it.
+
+```yaml
+mcp_servers:
+  remote:
+    url: https://mcp.example.com/mcp
+    # oauth:                  # only if the server needs it
+    #   client_id: abc        # for servers where clients cannot register themselves
+    #   client_secret: ${EXAMPLE_CLIENT_SECRET}
+    #   scopes: [read, write] # instead of those that the server asks for
+    #   callback_port: 8765   # default: any free port
+```
+
+- An app that you register yourself needs the redirect URL `http://127.0.0.1:<callback_port>/callback`.
+- The browser has to reach Ashron on `127.0.0.1`. If Ashron runs on another machine, set `callback_port` and forward it (`ssh -L 8765:127.0.0.1:8765 host`), or pass the address on which the browser fails to `curl` on that machine.
+- Tokens are stored unencrypted in `$XDG_DATA_HOME/ashron/mcp-auth`, readable only by you.
+- Servers with an `Authorization` header or `oauth: false` don't use OAuth.
 
 ## Headless Mode
 

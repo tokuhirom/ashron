@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -199,9 +200,34 @@ func TestLoadRejectsMistakes(t *testing.T) {
 		"MCP without target":  "mcp_servers: {s: {args: [x]}}",
 		"MCP with two":        "mcp_servers: {s: {command: x, url: 'http://x'}}",
 		"MCP invalid timeout": "mcp_servers: {s: {command: x, call_timeout: soon}}",
+		"OAuth for stdio":     "mcp_servers: {s: {command: x, oauth: {client_id: a}}}",
+		"OAuth secret only":   "mcp_servers: {s: {url: 'http://x', oauth: {client_secret: a}}}",
+		"OAuth invalid port":  "mcp_servers: {s: {url: 'http://x', oauth: {callback_port: 70000}}}",
 	} {
 		if _, err := loadString(t, content); err == nil {
 			t.Errorf("%s: expected an error", name)
+		}
+	}
+}
+
+func TestMCPOAuth(t *testing.T) {
+	t.Setenv("ASHRON_TEST_SECRET", "s3cret")
+	cfg, err := loadString(t, `
+mcp_servers:
+  plain: {url: "http://x"}
+  "off": {url: "http://x", oauth: false}
+  app: {url: "http://x", oauth: {client_id: id, client_secret: "${ASHRON_TEST_SECRET}", scopes: [a, b], callback_port: 8765}}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]MCPOAuthConfig{
+		"plain": {},
+		"off":   {Disabled: true},
+		"app":   {ClientID: "id", ClientSecret: "s3cret", Scopes: []string{"a", "b"}, CallbackPort: 8765},
+	} {
+		if got := cfg.MCPServers[name].OAuth; !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: %+v, want %+v", name, got, want)
 		}
 	}
 }

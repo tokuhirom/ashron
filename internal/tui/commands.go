@@ -133,7 +133,7 @@ func NewCommandRegistry() *CommandRegistry {
 			},
 			"/mcp": {
 				Name:        "/mcp",
-				Description: "Show MCP servers and their tools. Usage: /mcp [reconnect]",
+				Description: "Show MCP servers and their tools. Usage: /mcp [reconnect|login <server>|logout <server>]",
 				Body: func(cr *CommandRegistry, m *SimpleModel, args []string) tea.Cmd {
 					return m.RenderMCP(args)
 				},
