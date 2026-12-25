@@ -30,6 +30,7 @@ import (
 	"github.com/tokuhirom/ashron/internal/config"
 	"github.com/tokuhirom/ashron/internal/mcp"
 	"github.com/tokuhirom/ashron/internal/session"
+	"github.com/tokuhirom/ashron/internal/snapshot"
 	"github.com/tokuhirom/ashron/internal/tools"
 )
 
@@ -66,6 +67,13 @@ type SimpleModel struct {
 	waitingForApproval bool
 	pendingToolCalls   []api.ToolCall
 	showApprovalDetail bool
+	question           *pendingQuestion
+	queued             []string // prompts entered while the agent is working
+
+	// turns can be undone and undone can be redone; the last one is the newest.
+	turns     []turn
+	undone    []undoneTurn
+	restoring bool // files are being restored
 
 	// The operation in progress. run identifies it; see turnDoneMsg.
 	run                int
@@ -152,6 +160,10 @@ func NewSimpleModel(cfg *config.Config, sess *session.Session) (*SimpleModel, er
 		scratchpad,
 	)
 	tools.ConfigureScratchpad(scratchpad)
+	ag.CanAsk = true
+	if !cfg.Tools.NoSnapshots {
+		ag.Snapshots = snapshot.New(workspaceRoot)
+	}
 
 	// Create UI components
 	ta := textarea.New()
@@ -219,6 +231,8 @@ func NewSimpleModel(cfg *config.Config, sess *session.Session) (*SimpleModel, er
 	tools.ConfigureSubagents(ag.Subagents)
 
 	if isResume {
+		m.loadTurns(sess.Turns)
+		m.announcedMode = lastAnnouncedMode(m.messages)
 		m.restoreSessionDisplay()
 	}
 	m.registerCustomCommands()
@@ -239,7 +253,9 @@ func (m *SimpleModel) saveSession() {
 	if m.sess == nil {
 		return
 	}
+	m.collectSteps()
 	m.sess.Messages = m.messages
+	m.sess.Turns = m.storedTurns()
 	if err := m.sess.Save(); err != nil {
 		slog.Warn("Failed to save session", "error", err)
 	}
@@ -308,11 +324,7 @@ func (m *SimpleModel) switchModel(modelName string) error {
 		m.activeContext = m.config.DefaultContext
 	}
 	m.agent = m.agent.WithModel(api.NewClient(provCfg, modelCfg, &m.activeContext), &m.activeContext)
-	// Encrypted reasoning can only be read by the model that produced it.
-	m.messages = slices.Clone(m.messages)
-	for i := range m.messages {
-		m.messages[i].ResponseItems = nil
-	}
+	m.messages = withoutResponseItems(m.messages)
 	if m.sess != nil {
 		m.sess.Provider, m.sess.Model = provName, modelName
 	}
@@ -351,7 +363,7 @@ func (m *SimpleModel) Init() tea.Cmd {
 }
 
 func (m *SimpleModel) warnIfNoAgentsMD() {
-	if m.isResume || agentsmd.ReadAgentsMD() != "" {
+	if m.isResume || agentsmd.ReadProject() != "" {
 		return
 	}
 	m.AddDisplayContent(lipgloss.NewStyle().
@@ -386,6 +398,7 @@ func (m *SimpleModel) StartNewSession() tea.Cmd {
 
 	m.messages = initialMessagesForNewSession(m.availableSkills, &m.config.Tools)
 	m.pendingToolCalls = nil
+	m.turns, m.undone, m.queued, m.question = nil, nil, nil, nil
 	m.policy.ResetGrants()
 	m.announcedMode = agent.ModeDefault
 	m.waitingForApproval = false
@@ -447,6 +460,9 @@ func (m *SimpleModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.viewport.ScrollDown(1)
 				return m, nil
 			case 'c':
+				if m.restoring {
+					return m, nil
+				}
 				if m.loading {
 					m.cancelCurrentRequest()
 					cancelledSubagents := tools.CancelAllRunningSubagents()
@@ -461,6 +477,11 @@ func (m *SimpleModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.saveSession()
 					return m, tea.Quit
 				}
+			case 'g':
+				if !m.waitingForApproval {
+					return m, m.openEditor(m.textarea.Value())
+				}
+				return m, nil
 			case 'l':
 				m.viewport.GotoBottom()
 				m.statusMsg = "Screen cleared"
@@ -477,12 +498,18 @@ func (m *SimpleModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.Code == tea.KeyEsc && m.loading {
-			m.cancelCurrentRequest()
+			if !m.restoring {
+				m.cancelCurrentRequest()
+			}
+			return m, nil
+		}
+		if msg.Code == tea.KeyEsc && m.question != nil {
+			m.declineQuestion()
 			return m, nil
 		}
 
 		// Intercept navigation keys when completion popup is visible
-		if m.showCompletion && !m.loading {
+		if m.showCompletion && m.question == nil {
 			items := m.completionItems()
 			switch msg.Code {
 			case tea.KeyUp:
@@ -512,7 +539,10 @@ func (m *SimpleModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					selected := prefix + items[m.completionIndex]
 					m.showCompletion = false
 					if strings.HasPrefix(m.textarea.Value(), "/") {
-						return m, m.handleCommand(selected)
+						return m, m.submit(selected)
+					}
+					if m.textarea.Value() == selected {
+						return m, m.submit(selected) // nothing left to complete
 					}
 					m.textarea.SetValue(selected)
 					m.textarea.CursorEnd()
@@ -529,20 +559,8 @@ func (m *SimpleModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.viewport.PageDown()
 			return m, nil
 		case tea.KeyEnter:
-			// Send a message (blocked while loading)
-			if !m.loading && !m.waitingForApproval {
-				input := m.textarea.Value()
-				if strings.TrimSpace(input) != "" {
-					// Check for commands
-					if strings.HasPrefix(input, "/") {
-						return m, m.handleCommand(input)
-					}
-					// ! prefix: run shell command directly
-					if strings.HasPrefix(input, "!") {
-						return m, m.runShellCommand(strings.TrimPrefix(input, "!"))
-					}
-					return m, m.SendMessage(input)
-				}
+			if !m.waitingForApproval {
+				return m, m.submit(m.textarea.Value())
 			}
 		default:
 			// Handle tool approval with y/n
@@ -572,8 +590,22 @@ func (m *SimpleModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.handleToolDone(msg)
 
 	case compactDoneMsg:
-		m.handleCompactDone(msg)
+		return m, m.handleCompactDone(msg)
+
+	case restoreDoneMsg:
+		m.handleRestoreDone(msg)
 		return m, nil
+
+	case editorDoneMsg:
+		m.handleEditorDone(msg)
+		return m, nil
+
+	case commandReadyMsg:
+		if msg.run != m.run {
+			return m, nil
+		}
+		m.endRun()
+		return m, m.SendMessage(msg.prompt)
 
 	case spinner.TickMsg:
 		var spinCmd tea.Cmd
@@ -608,6 +640,9 @@ func (m *SimpleModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.run == m.run {
 			m.endRun()
 			m.handleShellCmdMsg(msg)
+			if m.deliverQueued() {
+				return m, m.requestTurn()
+			}
 		}
 		return m, nil
 	}
@@ -800,7 +835,7 @@ func (m *SimpleModel) updateInputMode() {
 // updateCompletionState updates the completion popup visibility based on textarea content.
 func (m *SimpleModel) updateCompletionState() {
 	items := m.completionItems()
-	m.showCompletion = len(items) > 0
+	m.showCompletion = len(items) > 0 && m.question == nil
 	if m.completionIndex >= len(items) {
 		m.completionIndex = max(0, len(items)-1)
 	}
@@ -879,7 +914,10 @@ func (m *SimpleModel) renderFooter() string {
 	} else if m.waitingForApproval {
 		b.WriteString(m.renderApprovalPanel())
 		b.WriteString("\n")
+	} else if m.question != nil {
+		b.WriteString(m.renderQuestion())
 	}
+	b.WriteString(m.renderQueued())
 
 	// The textarea is replaced by the approval prompt while waiting for
 	// tool approval; otherwise the normal textarea is shown.
@@ -1047,6 +1085,13 @@ func summarizeToolForApproval(tc api.ToolCall) string {
 		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err == nil && strings.TrimSpace(args.Name) != "" {
 			oneLiner = "read_skill: " + truncateForApproval(args.Name)
 		}
+	case "web_search":
+		var args struct {
+			Query string `json:"query"`
+		}
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err == nil && strings.TrimSpace(args.Query) != "" {
+			oneLiner = "web_search: " + truncateForApproval(args.Query)
+		}
 	case "fetch_url":
 		var args struct {
 			URL string `json:"url"`
@@ -1087,6 +1132,8 @@ func approvalWhy(tc api.ToolCall) string {
 		return "Reads file contents."
 	case "list_directory":
 		return "Lists files in a directory."
+	case "web_search":
+		return "Sends the query to the configured search service."
 	case "fetch_url":
 		return "Fetches content from a remote URL."
 	case "read_skill":
@@ -1242,11 +1289,29 @@ func (m *SimpleModel) announceMode() {
 	if (mode == agent.ModePlan) == (previous == agent.ModePlan) {
 		return
 	}
-	text := "Plan mode is off. Carry out requests directly."
+	text := planModeOff
 	if mode == agent.ModePlan {
-		text = "Plan mode is on. Investigate as needed, then present a concise plan. Do not change anything until the user leaves plan mode; file edits are refused."
+		text = planModeOn
 	}
 	m.messages = append(m.messages, api.NewSystemMessage(text))
+}
+
+const (
+	planModeOn  = "Plan mode is on. Investigate as needed, then present a concise plan. Do not change anything until the user leaves plan mode; file edits are refused."
+	planModeOff = "Plan mode is off. Carry out requests directly."
+)
+
+// lastAnnouncedMode returns the mode that a conversation tells the model about.
+func lastAnnouncedMode(messages []api.Message) agent.Mode {
+	for _, msg := range slices.Backward(messages) {
+		if msg.Role == "system" && msg.Content == planModeOn {
+			return agent.ModePlan
+		}
+		if msg.Role == "system" && msg.Content == planModeOff {
+			break
+		}
+	}
+	return agent.ModeDefault
 }
 
 // updateViewportContent updates the viewport with current display content.
@@ -1420,7 +1485,7 @@ func (m *SimpleModel) RenderSessions(args []string) tea.Cmd {
 			if s.ID == currentID {
 				marker = "*"
 			}
-			fmt.Fprintf(&sb, "  %s %2d. %s  %s  %s/%s\n", marker, i+1, s.ID, s.CreatedAt.Local().Format(time.DateTime), shortPath(s.WorkingDir), s.Model)
+			fmt.Fprintf(&sb, "  %s %2d. %s  %s  %s/%s  %s\n", marker, i+1, s.ID, s.CreatedAt.Local().Format(time.DateTime), shortPath(s.WorkingDir), s.Model, sanitizeForDisplay(s.Title))
 		}
 		sb.WriteString("\nUsage: /sessions resume <id> | /sessions delete <id>")
 
@@ -1455,6 +1520,8 @@ func (m *SimpleModel) RenderSessions(args []string) tea.Cmd {
 
 		m.isResume = true
 		m.messages = refreshSystemPrompt(sess.Messages, initialMessagesForNewSession(m.availableSkills, &m.config.Tools)[0])
+		m.loadTurns(sess.Turns)
+		m.announcedMode = lastAnnouncedMode(m.messages)
 		m.policy.ResetGrants()
 		m.pendingToolCalls = nil
 		m.waitingForApproval = false
@@ -1534,7 +1601,7 @@ func (m *SimpleModel) RenderCustomCommands() tea.Cmd {
 	if len(m.availableCustomCommands) == 0 {
 		m.AddDisplayContent(lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#626262")).
-			Render("No custom commands found. Add *.md files under $XDG_CONFIG_HOME/ashron/commands."), "")
+			Render("No custom commands found. Add *.md files under .ashron/commands or $XDG_CONFIG_HOME/ashron/commands."), "")
 		return nil
 	}
 
@@ -1557,7 +1624,7 @@ func (m *SimpleModel) RenderSkills() tea.Cmd {
 	if len(m.availableSkills) == 0 {
 		msg := lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#626262")).
-			Render("No local skills found. Looked under $XDG_CONFIG_HOME/ashron/skills and ~/.config/ashron/skills.")
+			Render("No skills found. Add them under .ashron/skills, .agents/skills or $XDG_CONFIG_HOME/ashron/skills.")
 		m.AddDisplayContent(msg, "")
 		return nil
 	}
@@ -1596,6 +1663,13 @@ func (m *SimpleModel) registerCustomCommands() {
 }
 
 func (m *SimpleModel) runCustomCommand(cmd customcmd.Command, args []string) tea.Cmd {
+	if commands := customcmd.ShellCommands(cmd.Template); len(commands) > 0 {
+		m.showHint(fmt.Sprintf("↪ /%s (%s)", cmd.Name, cmd.Path))
+		for _, c := range commands {
+			m.showHint("  $ " + c)
+		}
+		return m.renderCustomCommand(cmd, args)
+	}
 	expanded := customcmd.Expand(cmd.Template, args)
 	if strings.TrimSpace(expanded) == "" {
 		m.AddDisplayContent(lipgloss.NewStyle().
@@ -1641,8 +1715,10 @@ func buildHeaderLines(yolo bool) []string {
 }
 
 // Helper functions for managing messages
-func (m *SimpleModel) addUserMessage(content string) {
-	m.messages = append(m.messages, api.NewUserMessage(content))
+func (m *SimpleModel) addUserMessage(content string, images ...api.Image) {
+	msg := api.NewUserMessage(content)
+	msg.Images = images
+	m.messages = append(m.messages, msg)
 	// Persist immediately so interrupted requests are resumable.
 	m.saveSession()
 }
@@ -1681,6 +1757,7 @@ func (m *SimpleModel) rejectPendingTools() {
 	m.AddDisplayContent(lipgloss.NewStyle().
 		Foreground(lipgloss.Color("#FF3333")).
 		Render("✗ Rejected. Tell Ashron what to do instead."), "")
+	m.returnQueued()
 	m.saveSession()
 }
 
@@ -1747,4 +1824,5 @@ func (m *SimpleModel) Close() {
 	tools.CancelAllRunningSubagents()
 	tools.StopBackgroundCommands()
 	m.mcp.Close()
+	m.agent.Snapshots.Close()
 }

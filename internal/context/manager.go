@@ -22,6 +22,9 @@ const (
 	// prunedMarker ends every tool result shortened by Prune.
 	prunedMarker = "\n[truncated]"
 
+	// imageTokens is a rough estimate of what one image costs.
+	imageTokens = 1000
+
 	// pruneRatio is the fraction of MaxTokens at which lightweight pruning
 	// (tool output truncation) kicks in. This is the first line of defense.
 	pruneRatio = 0.80
@@ -83,6 +86,7 @@ func (m *Manager) GetTokenUsage(messages []api.Message) int {
 	for _, msg := range messages {
 		count(msg.Content)
 		count(msg.ReasoningContent)
+		other += imageTokens * len(msg.Images)
 		for _, tc := range msg.ToolCalls {
 			count(tc.Function.Name)
 			count(tc.Function.Arguments)
@@ -166,6 +170,10 @@ func (m *Manager) Prune(messages []api.Message) []api.Message {
 	result := make([]api.Message, len(messages))
 	copy(result, messages)
 	for i := 0; i < cutoff; i++ {
+		for _, img := range result[i].Images {
+			result[i].Content += fmt.Sprintf("\n[image %s dropped to save space]", img.Name)
+		}
+		result[i].Images = nil
 		if result[i].Role == "tool" && len(result[i].Content) > toolOutputTruncateLen && !strings.HasSuffix(result[i].Content, prunedMarker) {
 			result[i].Content = strings.ToValidUTF8(result[i].Content[:toolOutputTruncateLen], "") +
 				fmt.Sprintf("\n[old output dropped; call get_tool_result with id=%q if you need it again]", result[i].ToolCallID) +

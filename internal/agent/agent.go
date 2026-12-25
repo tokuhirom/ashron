@@ -13,6 +13,7 @@ import (
 	"github.com/tokuhirom/ashron/internal/api"
 	"github.com/tokuhirom/ashron/internal/config"
 	contextmgr "github.com/tokuhirom/ashron/internal/context"
+	"github.com/tokuhirom/ashron/internal/snapshot"
 	"github.com/tokuhirom/ashron/internal/subagent"
 	"github.com/tokuhirom/ashron/internal/tools"
 )
@@ -34,6 +35,12 @@ type Agent struct {
 	// Subagents are the subagents of this conversation; nil if there are none.
 	Subagents   *subagent.Manager
 	subagentCfg SubagentConfig
+
+	// Snapshots records which files the tools change; nil if nobody needs it.
+	Snapshots *snapshot.Recorder
+
+	// CanAsk is set by front ends that answer ask_user calls themselves.
+	CanAsk bool
 
 	// MaxTurns ends Run after this many model requests. 0 means no limit.
 	MaxTurns int
@@ -69,6 +76,7 @@ type Events struct {
 	TextReset  func()       // the text of this turn is void, because the reply is requested again
 	Status     func(string) // what the agent is doing, for a progress display
 	Notice     func(string) // something the user should know
+	Compacted  func()       // the conversation was replaced with a summary
 	Completion func(*api.Completion)
 	ToolStart  func(api.ToolCall)
 	ToolEnd    func(api.ToolCall, api.ToolResult)
@@ -93,11 +101,12 @@ func (e *Events) notice(s string) {
 
 // Tools returns the tools offered to the model.
 func (a *Agent) Tools(ctx context.Context) []api.Tool {
-	defs := a.Exec.Tools(ctx)
-	if a.ToolFilter == nil {
-		return defs
-	}
-	return slices.DeleteFunc(defs, func(t api.Tool) bool { return !a.ToolFilter(t.Function.Name) })
+	return slices.DeleteFunc(a.Exec.Tools(ctx), func(t api.Tool) bool {
+		name := t.Function.Name
+		return (a.ToolFilter != nil && !a.ToolFilter(name)) ||
+			(name == tools.AskUserTool && !a.CanAsk) ||
+			a.Policy.toolDenied(name)
+	})
 }
 
 // Turn requests one reply from the model. It returns the conversation, which
@@ -135,6 +144,9 @@ func (a *Agent) Turn(ctx context.Context, messages []api.Message, ev Events) ([]
 			var cerr error
 			if messages, cerr = a.Compact(ctx, messages); cerr != nil {
 				return messages, nil, errors.Join(err, cerr)
+			}
+			if ev.Compacted != nil {
+				ev.Compacted()
 			}
 		case errors.Is(err, api.ErrStreamInterrupted) || api.IsRetryable(err):
 			if attempt >= maxStreamAttempts {
@@ -184,6 +196,9 @@ func (a *Agent) fitContext(ctx context.Context, messages []api.Message, ev Event
 		ev.notice(fmt.Sprintf("Could not summarize the conversation: %v", err))
 		return messages, nil
 	}
+	if ev.Compacted != nil {
+		ev.Compacted()
+	}
 	ev.notice(fmt.Sprintf("Context compacted: ~%dk → ~%dk tokens", before/1000, a.Context.GetTokenUsage(compacted)/1000))
 	return compacted, nil
 }
@@ -212,8 +227,20 @@ func (a *Agent) RunTool(ctx context.Context, tc api.ToolCall) (api.ToolResult, a
 	if reason := a.Policy.Denied(tc); reason != "" {
 		return rejected(tc, reason)
 	}
-	result := a.Exec.Execute(ctx, tc)
-	return result, api.NewToolMessage(tc.ID, tools.FitToolResult(name, result.Output, a.MaxTokens))
+	var result api.ToolResult
+	if mayChangeFiles(tc) {
+		a.Snapshots.Track(func() { result = a.Exec.Execute(ctx, tc) })
+	} else {
+		result = a.Exec.Execute(ctx, tc)
+	}
+	msg := api.NewToolMessage(tc.ID, tools.FitToolResult(name, result.Output, a.MaxTokens))
+	msg.Images = result.Images
+	return result, msg
+}
+
+// AnswerQuestion returns the result of an ask_user call.
+func AnswerQuestion(tc api.ToolCall, answer string) api.Message {
+	return api.NewToolMessage(tc.ID, "The user answered: "+answer)
 }
 
 // RejectTool returns the result of a tool call that the user did not approve.

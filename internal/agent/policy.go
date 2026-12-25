@@ -100,6 +100,7 @@ var harmlessTools = map[string]bool{
 	"scratchpad_write":    true,
 	"memory_list":         true,
 	"update_todos":        true,
+	tools.AskUserTool:     true,
 	"command_output":      true,
 	"stop_command":        true,
 	"spawn_subagent":      true,
@@ -112,10 +113,51 @@ var harmlessTools = map[string]bool{
 
 // Denied returns why a tool call must not run at all, or "".
 func (p *Policy) Denied(tc api.ToolCall) string {
+	if p.toolDenied(tc.Function.Name) {
+		return "the user's configuration forbids this tool. Don't work around it."
+	}
+	if tc.Function.Name == "execute_command" {
+		var args tools.ExecuteCommandArgs
+		if json.Unmarshal([]byte(tc.Function.Arguments), &args) == nil {
+			if rule := p.deniedCommand(args.Command); rule != "" {
+				return fmt.Sprintf("the user's configuration forbids this command (rule %q). Don't work around it.", rule)
+			}
+		}
+	}
 	if p.Mode() == ModePlan && IsEditTool(tc.Function.Name) {
 		return "plan mode is active, so files cannot be edited. Present the plan; the user leaves plan mode when they want it carried out."
 	}
 	return ""
+}
+
+func (p *Policy) toolDenied(name string) bool { return listed(p.cfg.DenyTools, name) }
+
+// deniedCommand returns the rule that forbids a command, or "". It looks at each
+// part of a compound command. This stops a model that means well, but a shell
+// offers endless ways to write a command differently.
+func (p *Policy) deniedCommand(command string) string {
+	parts := []string{strings.TrimSpace(command)}
+	for _, part := range strings.FieldsFunc(command, func(r rune) bool { return strings.ContainsRune(";&|\n\r()`{}", r) }) {
+		parts = append(parts, strings.Join(strings.Fields(part), " "))
+	}
+	for _, rule := range p.cfg.DenyCommands {
+		for _, part := range parts {
+			if isPattern(rule) {
+				if ok, err := regexp.MatchString(rule[1:len(rule)-1], part); err == nil && ok {
+					return rule
+				}
+			} else if part == rule || strings.HasPrefix(part, rule+" ") {
+				return rule
+			}
+		}
+	}
+	return ""
+}
+
+// mayChangeFiles reports whether a tool call can change files in the workspace.
+func mayChangeFiles(tc api.ToolCall) bool {
+	name := tc.Function.Name
+	return IsEditTool(name) || name == "execute_command" || strings.HasPrefix(name, mcp.ToolPrefix)
 }
 
 // AutoApproved reports whether a tool call may run without asking the user.
@@ -155,8 +197,10 @@ func (p *Policy) AutoApproved(tc api.ToolCall) bool {
 	return p.listed(name)
 }
 
-func (p *Policy) listed(name string) bool {
-	for _, pattern := range p.cfg.AutoApproveTools {
+func (p *Policy) listed(name string) bool { return listed(p.cfg.AutoApproveTools, name) }
+
+func listed(patterns []string, name string) bool {
+	for _, pattern := range patterns {
 		if pattern == name {
 			return true
 		}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/tokuhirom/ashron/internal/api"
 	"github.com/tokuhirom/ashron/internal/config"
+	"github.com/tokuhirom/ashron/internal/media"
 )
 
 const (
@@ -25,7 +26,7 @@ type ReadFileArgs struct {
 	Limit  int    `json:"limit"`
 }
 
-// ReadFile returns numbered lines of a text file.
+// ReadFile returns the numbered lines of a text file, or an image.
 func ReadFile(cfg *config.ToolsConfig, toolCallID string, argsJSON string) api.ToolResult {
 	var args ReadFileArgs
 	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
@@ -52,7 +53,15 @@ func ReadFile(cfg *config.ToolsConfig, toolCallID string, argsJSON string) api.T
 	defer func() { _ = file.Close() }()
 
 	reader := bufio.NewReaderSize(file, 64*1024)
-	if head, _ := reader.Peek(8000); isBinary(head) {
+	head, _ := reader.Peek(8000)
+	if media.IsImage(head) {
+		img, err := media.Load(path)
+		if err != nil {
+			return errorResult(toolCallID, err)
+		}
+		return api.ToolResult{ToolCallID: toolCallID, Output: fmt.Sprintf("[image %s, shown below]", path), Images: []api.Image{img}}
+	}
+	if isBinary(head) {
 		return errorResult(toolCallID, fmt.Errorf("%s is a binary file (%d bytes)", path, st.Size()))
 	}
 

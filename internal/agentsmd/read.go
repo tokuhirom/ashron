@@ -1,54 +1,68 @@
+// Package agentsmd reads the instructions that users and projects give to agents.
 package agentsmd
 
 import (
+	"errors"
+	"io/fs"
 	"log/slog"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
+
+	"github.com/tokuhirom/ashron/internal/project"
 )
 
+// ReadAgentsMD returns the user's own instructions followed by those of the
+// project, from the general to the specific.
 func ReadAgentsMD() string {
-	// Search for AGENTS.md from current directory upwards
-	dir, err := os.Getwd()
-	if err != nil {
-		slog.Error("Failed to get current directory",
-			slog.Any("error", err))
-		return ""
+	var parts []string
+	if global := read(filepath.Join(project.ConfigDir(), "AGENTS.md")); global != "" {
+		parts = append(parts, global)
 	}
-
-	for {
-		candidate := dir + "/AGENTS.md"
-		if _, err := os.Stat(candidate); err == nil {
-			slog.Info("Found AGENTS.md",
-				slog.String("path", candidate))
-
-			content, err := os.ReadFile(candidate)
-			if err != nil {
-				slog.Error("Failed to read AGENTS.md",
-					slog.String("path", candidate),
-					slog.Any("error", err))
-				return ""
-			}
-			return string(content)
-		}
-
-		parent := parentDir(dir)
-		if parent == dir {
-			break // reached root
-		}
-		dir = parent
+	if project := ReadProject(); project != "" {
+		parts = append(parts, project)
 	}
-
-	return ""
+	return strings.Join(parts, "\n\n")
 }
 
-// parentDir returns the parent directory of the given path
-func parentDir(path string) string {
-	if path == "/" {
-		return "/"
+// ReadProject returns the instructions of the project: every AGENTS.md from the
+// root of the repository down to the working directory. Where there is none,
+// CLAUDE.md is used.
+func ReadProject() string {
+	dirs := project.Dirs()
+	var parts []string
+	for _, dir := range slices.Backward(dirs) {
+		if text := readDir(dir); text != "" {
+			parts = append(parts, text)
+		}
 	}
-	parts := strings.Split(path, string(os.PathSeparator))
-	if len(parts) <= 1 {
-		return path
+	if len(parts) > 0 || len(dirs) == 0 {
+		return strings.Join(parts, "\n\n")
 	}
-	return strings.Join(parts[:len(parts)-1], string(os.PathSeparator))
+	// A directory that holds several repositories can have a common file.
+	for dir := filepath.Dir(dirs[len(dirs)-1]); ; dir = filepath.Dir(dir) {
+		if text := read(filepath.Join(dir, "AGENTS.md")); text != "" || dir == filepath.Dir(dir) {
+			return text
+		}
+	}
+}
+
+func readDir(dir string) string {
+	if text := read(filepath.Join(dir, "AGENTS.md")); text != "" {
+		return text
+	}
+	return read(filepath.Join(dir, "CLAUDE.md"))
+}
+
+func read(path string) string {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			slog.Error("Failed to read instructions", slog.String("path", path), slog.Any("error", err))
+		}
+		return ""
+	}
+	slog.Info("Found instructions", slog.String("path", path))
+	return strings.TrimSpace(string(content))
 }

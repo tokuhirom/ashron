@@ -57,17 +57,28 @@ type ModelConfig struct {
 	ReasoningEffort   string
 	// MaxOutputTokens limits one response. 0 leaves it to the provider.
 	MaxOutputTokens int
-	Context         *ContextConfig
+	// TextOnly is set for models that do not accept images.
+	TextOnly bool
+	Context  *ContextConfig
 }
 
 type ToolsConfig struct {
 	AutoApproveTools    []string
 	AutoApproveCommands []string
-	MaxOutputSize       int
-	CommandTimeout      time.Duration
-	SandboxMode         string
-	Yolo                bool
-	MCPServers          map[string]MCPServerConfig
+	// DenyTools and DenyCommands are refused, even in YOLO mode.
+	DenyTools      []string
+	DenyCommands   []string
+	MaxOutputSize  int
+	CommandTimeout time.Duration
+	// NoSnapshots turns off the recording of file changes for /undo.
+	NoSnapshots bool
+	// Formatters run after a file was edited. The first match is used.
+	Formatters []Formatter
+	// WebSearch is nil if no search provider is configured.
+	WebSearch   *WebSearchConfig
+	SandboxMode string
+	Yolo        bool
+	MCPServers  map[string]MCPServerConfig
 }
 
 type ContextConfig struct {
@@ -128,15 +139,22 @@ type rawModelConfig struct {
 	ParallelToolCalls *bool                     `yaml:"parallel_tool_calls"`
 	ReasoningEffort   string                    `yaml:"reasoning_effort"`
 	MaxOutputTokens   int                       `yaml:"max_output_tokens"`
+	Images            *bool                     `yaml:"images"`
 	Context           *rawContextOverrideConfig `yaml:"context"`
 }
 
 type rawToolsConfig struct {
 	AutoApproveTools    []string `yaml:"auto_approve_tools"`
 	AutoApproveCommands []string `yaml:"auto_approve_commands"`
+	DenyTools           []string `yaml:"deny_tools"`
+	DenyCommands        []string `yaml:"deny_commands"`
 	MaxOutputSize       int      `yaml:"max_output_size"`
 	CommandTimeout      string   `yaml:"command_timeout"`
 	SandboxMode         string   `yaml:"sandbox_mode"`
+
+	Snapshots  *bool              `yaml:"snapshots"`
+	Formatters rawFormatters      `yaml:"formatters"`
+	WebSearch  rawWebSearchConfig `yaml:"web_search"`
 }
 
 type rawContextConfig struct {
@@ -284,6 +302,23 @@ func convertConfig(raw rawConfig) (*Config, error) {
 		return nil, err
 	}
 
+	formatters, err := raw.Tools.Formatters.convert()
+	if err != nil {
+		return nil, err
+	}
+	webSearch, err := raw.Tools.WebSearch.convert()
+	if err != nil {
+		return nil, err
+	}
+	for _, rule := range raw.Tools.DenyCommands {
+		// Unlike a broken approval rule, a broken deny rule would go unnoticed.
+		if len(rule) > 2 && strings.HasPrefix(rule, "/") && strings.HasSuffix(rule, "/") {
+			if _, err := regexp.Compile(rule[1 : len(rule)-1]); err != nil {
+				return nil, fmt.Errorf("invalid tools.deny_commands: %w", err)
+			}
+		}
+	}
+
 	autoCompact := true
 	if raw.DefaultContext.AutoCompact != nil {
 		autoCompact = *raw.DefaultContext.AutoCompact
@@ -317,6 +352,7 @@ func convertConfig(raw rawConfig) (*Config, error) {
 				ParallelToolCalls: rm.ParallelToolCalls,
 				ReasoningEffort:   rm.ReasoningEffort,
 				MaxOutputTokens:   rm.MaxOutputTokens,
+				TextOnly:          rm.Images != nil && !*rm.Images,
 			}
 			if rm.Context != nil {
 				ctx := mergeContext(defaultContext, rm.Context)
@@ -344,6 +380,11 @@ func convertConfig(raw rawConfig) (*Config, error) {
 		Tools: ToolsConfig{
 			AutoApproveTools:    raw.Tools.AutoApproveTools,
 			AutoApproveCommands: raw.Tools.AutoApproveCommands,
+			DenyTools:           raw.Tools.DenyTools,
+			DenyCommands:        raw.Tools.DenyCommands,
+			NoSnapshots:         raw.Tools.Snapshots != nil && !*raw.Tools.Snapshots,
+			Formatters:          formatters,
+			WebSearch:           webSearch,
 			MaxOutputSize:       raw.Tools.MaxOutputSize,
 			CommandTimeout:      cmdTimeout,
 			SandboxMode:         raw.Tools.SandboxMode,

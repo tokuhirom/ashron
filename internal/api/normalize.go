@@ -56,6 +56,8 @@ func RepairToolPairs(messages []Message) []Message {
 //   - empty assistant messages are dropped
 //   - tool call arguments are always valid JSON
 //   - reasoning content is only kept for the tool loop in progress
+//   - images of tool results follow in a user message, because tool messages
+//     can only contain text
 //
 // The input is never modified.
 func NormalizeMessages(messages []Message) []Message {
@@ -99,7 +101,50 @@ func NormalizeMessages(messages []Message) []Message {
 	if len(system) > 0 {
 		out = append(out, NewSystemMessage(strings.Join(system, "\n\n")))
 	}
-	return append(out, RepairToolPairs(rest)...)
+	return append(out, moveToolImages(RepairToolPairs(rest))...)
+}
+
+// moveToolImages moves the images of tool results into a user message after the
+// results. All results of a turn have to stay together.
+func moveToolImages(messages []Message) []Message {
+	out := make([]Message, 0, len(messages))
+	var images []Image
+	flush := func() {
+		if len(images) == 0 {
+			return
+		}
+		names := make([]string, len(images))
+		for i, img := range images {
+			names[i] = img.Name
+		}
+		msg := NewUserMessage(systemReminderOpen + "Images from the tool results above: " + strings.Join(names, ", ") + systemReminderClose)
+		msg.Images, images = images, nil
+		out = append(out, msg)
+	}
+	for _, m := range messages {
+		if m.Role != "tool" {
+			flush()
+		} else {
+			images = append(images, m.Images...)
+			m.Images = nil
+		}
+		out = append(out, m)
+	}
+	flush()
+	return out
+}
+
+// withoutImages replaces images with a note, for models that only read text.
+func withoutImages(messages []Message) []Message {
+	out := make([]Message, len(messages))
+	for i, m := range messages {
+		for _, img := range m.Images {
+			m.Content += "\n[image " + img.Name + " not shown: the model does not support images]"
+		}
+		m.Images = nil
+		out[i] = m
+	}
+	return out
 }
 
 func sanitizeToolCalls(calls []ToolCall) []ToolCall {

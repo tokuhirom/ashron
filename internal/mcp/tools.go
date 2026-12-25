@@ -11,6 +11,7 @@ import (
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/tokuhirom/ashron/internal/api"
+	"github.com/tokuhirom/ashron/internal/media"
 )
 
 // ToolPrefix starts the name of every MCP tool: mcp__<server>__<tool>.
@@ -60,8 +61,9 @@ func objectSchema(schema any) any {
 	return out
 }
 
-func renderResult(res *sdk.CallToolResult) string {
+func renderResult(res *sdk.CallToolResult) (string, []api.Image) {
 	var parts []string
+	var images []api.Image
 	for _, c := range res.Content {
 		switch c := c.(type) {
 		case *sdk.TextContent:
@@ -75,7 +77,13 @@ func renderResult(res *sdk.CallToolResult) string {
 		case *sdk.ResourceLink:
 			parts = append(parts, fmt.Sprintf("[resource %s: %s]", c.Name, c.URI))
 		case *sdk.ImageContent:
-			parts = append(parts, fmt.Sprintf("[image %s, %d bytes, not shown]", c.MIMEType, len(c.Data)))
+			img, err := media.FromBytes(fmt.Sprintf("%d", len(images)+1), c.Data)
+			if err != nil {
+				parts = append(parts, fmt.Sprintf("[%v]", err))
+				continue
+			}
+			images = append(images, img)
+			parts = append(parts, fmt.Sprintf("[image %s, shown below]", img.Name))
 		case *sdk.AudioContent:
 			parts = append(parts, fmt.Sprintf("[audio %s, %d bytes, not shown]", c.MIMEType, len(c.Data)))
 		}
@@ -85,5 +93,5 @@ func renderResult(res *sdk.CallToolResult) string {
 			parts = append(parts, string(b))
 		}
 	}
-	return strings.Join(parts, "\n")
+	return strings.Join(parts, "\n"), images
 }

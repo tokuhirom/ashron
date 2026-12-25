@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 
 	"github.com/tokuhirom/ashron/internal/api"
@@ -16,7 +17,7 @@ import (
 type ToolSource interface {
 	Tools(ctx context.Context) []api.Tool
 	Has(name string) bool
-	Call(ctx context.Context, name string, args json.RawMessage) (string, error)
+	Call(ctx context.Context, name string, args json.RawMessage) (string, []api.Image, error)
 }
 
 var fileEditTools = map[string]bool{
@@ -58,6 +59,9 @@ func NewExecutor(cfg *config.ToolsConfig, store *ResultStore, external ToolSourc
 // servers that are still starting.
 func (e *Executor) Tools(ctx context.Context) []api.Tool {
 	defs := GetBuiltinTools()
+	if e.config.WebSearch == nil {
+		defs = slices.DeleteFunc(defs, func(t api.Tool) bool { return t.Function.Name == "web_search" })
+	}
 	if e.external != nil {
 		defs = append(defs, e.external.Tools(ctx)...)
 	}
@@ -88,6 +92,9 @@ func (e *Executor) Execute(ctx context.Context, toolCall api.ToolCall) api.ToolR
 	}
 
 	var result api.ToolResult
+	if name == AskUserTool {
+		return errorResult(toolCall.ID, errors.New("nobody can answer questions here"))
+	}
 	if tool, ok := e.toolInfoByName[name]; ok {
 		if tool.ctxCallback != nil {
 			result = tool.ctxCallback(ctx, e.config, toolCall.ID, args)
@@ -95,13 +102,19 @@ func (e *Executor) Execute(ctx context.Context, toolCall api.ToolCall) api.ToolR
 			result = tool.callback(e.config, toolCall.ID, args)
 		}
 	} else if e.external != nil && e.external.Has(name) {
-		out, err := e.external.Call(ctx, name, json.RawMessage(args))
-		result = api.ToolResult{ToolCallID: toolCall.ID, Output: out, Error: err}
+		out, images, err := e.external.Call(ctx, name, json.RawMessage(args))
+		result = api.ToolResult{ToolCallID: toolCall.ID, Output: out, Images: images, Error: err}
 		if err != nil {
 			result.Output = "Error: " + err.Error()
 		}
 	} else {
 		return errorResult(toolCall.ID, fmt.Errorf("unknown tool %q", name))
+	}
+
+	if fileEditTools[name] && result.Error == nil {
+		if note := formatEdited(ctx, e.config, args); note != "" {
+			result.Output += "\n" + note
+		}
 	}
 
 	if e.ResultStore != nil {

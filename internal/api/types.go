@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/base64"
 	"encoding/json"
 )
 
@@ -55,6 +56,36 @@ type Message struct {
 	// (including encrypted reasoning) so they can be replayed verbatim. It is
 	// persisted with the session but never sent to chat-completions providers.
 	ResponseItems []json.RawMessage `json:"response_items,omitempty"`
+
+	// Images belong to a user message, or to the result of a tool that read one.
+	Images []Image `json:"images,omitempty"`
+
+	// parts makes MarshalJSON produce what the chat-completions API expects
+	// instead of the form that is stored with a session.
+	parts bool
+}
+
+// Image is an image that the model gets to see.
+type Image struct {
+	Name      string `json:"name,omitempty"`
+	MediaType string `json:"media_type"`
+	Data      []byte `json:"data"`
+}
+
+// dataURL returns the image as the APIs accept it.
+func (i Image) dataURL() string {
+	return "data:" + i.MediaType + ";base64," + base64.StdEncoding.EncodeToString(i.Data)
+}
+
+// contentPart is an element of the content of a chat-completions message.
+type contentPart struct {
+	Type     string        `json:"type"` // "text" or "image_url"
+	Text     string        `json:"text,omitempty"`
+	ImageURL *contentImage `json:"image_url,omitempty"`
+}
+
+type contentImage struct {
+	URL string `json:"url"`
 }
 
 // Tool represents a function that can be called by the model
@@ -163,6 +194,8 @@ type ToolResult struct {
 	ToolCallID string `json:"tool_call_id"`
 	Output     string `json:"output"`
 	Error      error  `json:"error,omitempty"`
+	// Images are shown to the model along with the output.
+	Images []Image `json:"images,omitempty"`
 }
 
 // MarshalJSON customizes JSON serialization of Message.
@@ -174,12 +207,13 @@ func (m Message) MarshalJSON() ([]byte, error) {
 	// Use a separate type to avoid infinite recursion.
 	type plain struct {
 		Role       string     `json:"role"`
-		Content    *string    `json:"content"`
+		Content    any        `json:"content"`
 		ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
 		ToolCallID string     `json:"tool_call_id,omitempty"`
 
 		ReasoningContent string            `json:"reasoning_content,omitempty"`
 		ResponseItems    []json.RawMessage `json:"response_items,omitempty"`
+		Images           []Image           `json:"images,omitempty"`
 	}
 	p := plain{
 		Role:             m.Role,
@@ -188,10 +222,23 @@ func (m Message) MarshalJSON() ([]byte, error) {
 		ReasoningContent: m.ReasoningContent,
 		ResponseItems:    m.ResponseItems,
 	}
-	if m.Content != "" || len(m.ToolCalls) == 0 {
-		p.Content = &m.Content
+	switch {
+	case m.parts && len(m.Images) > 0:
+		var parts []contentPart
+		if m.Content != "" {
+			parts = append(parts, contentPart{Type: "text", Text: m.Content})
+		}
+		for _, img := range m.Images {
+			parts = append(parts, contentPart{Type: "image_url", ImageURL: &contentImage{URL: img.dataURL()}})
+		}
+		p.Content = parts
+	case m.Content != "" || len(m.ToolCalls) == 0:
+		p.Content = m.Content
 	}
 	// else: Content stays nil → serialized as null
+	if !m.parts {
+		p.Images = m.Images
+	}
 	return json.Marshal(p)
 }
 

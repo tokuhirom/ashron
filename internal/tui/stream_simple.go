@@ -27,6 +27,7 @@ type turnDoneMsg struct {
 	messages   []api.Message
 	completion *api.Completion
 	notices    []string
+	compacted  bool
 	err        error
 }
 
@@ -80,13 +81,7 @@ func (l *liveState) snapshot() (text, status string) {
 func (m *SimpleModel) SendMessage(input string) tea.Cmd {
 	slog.Info("User sending message", slog.Int("length", len(input)))
 
-	m.announceMode()
-	m.AddDisplayContent(lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#04B575")).
-		Bold(true).
-		Render("You: ")+compactUserInputForDisplay(input), "")
-	m.addUserMessage(input)
-	m.textarea.SetValue("")
+	m.addPrompt(input)
 	return m.requestTurn()
 }
 
@@ -128,6 +123,7 @@ func (m *SimpleModel) cancelCurrentRequest() {
 	m.AddDisplayContent(lipgloss.NewStyle().
 		Foreground(lipgloss.Color("#FF7F50")).
 		Render("✗ Cancelled"), "")
+	m.returnQueued()
 	m.saveSession()
 }
 
@@ -138,6 +134,7 @@ func (m *SimpleModel) requestTurn() tea.Cmd {
 
 	request := func() tea.Msg {
 		var notices []string
+		compacted := false
 		next, completion, err := ag.Turn(ctx, messages, agent.Events{
 			Text: func(s string) {
 				live.update(run, func() {
@@ -148,8 +145,9 @@ func (m *SimpleModel) requestTurn() tea.Cmd {
 			TextReset: func() { live.update(run, live.text.Reset) },
 			Status:    func(s string) { live.update(run, func() { live.status = s }) },
 			Notice:    func(s string) { notices = append(notices, s) },
+			Compacted: func() { compacted = true },
 		})
-		return turnDoneMsg{run: run, messages: next, completion: completion, notices: notices, err: err}
+		return turnDoneMsg{run: run, messages: next, completion: completion, notices: notices, compacted: compacted, err: err}
 	}
 	return tea.Batch(request, loadingTick(run))
 }
@@ -160,12 +158,16 @@ func (m *SimpleModel) handleTurnDone(msg turnDoneMsg) tea.Cmd {
 		return nil
 	}
 	m.endRun()
+	if msg.compacted {
+		m.keepForUndo()
+	}
 	m.messages = msg.messages
 	for _, n := range msg.notices {
 		m.AddDisplayContent(lipgloss.NewStyle().Foreground(lipgloss.Color("#FFA500")).Render("! " + n))
 	}
 	if msg.err != nil {
 		m.showError(msg.err)
+		m.returnQueued()
 		m.saveSession()
 		return nil
 	}
@@ -192,6 +194,9 @@ func (m *SimpleModel) handleTurnDone(msg turnDoneMsg) tea.Cmd {
 		return m.executeNextTool()
 	}
 
+	if m.deliverQueued() {
+		return m.requestTurn()
+	}
 	if reminder, ok := m.agent.SubagentReminder(); ok {
 		m.messages = append(m.messages, reminder)
 		return m.requestTurn()
@@ -256,6 +261,9 @@ func (m *SimpleModel) executeNextTool() tea.Cmd {
 	}
 	tc := m.pendingToolCalls[0]
 	m.pendingToolCalls = m.pendingToolCalls[1:]
+	if tc.Function.Name == tools.AskUserTool && m.policy.Denied(tc) == "" {
+		return m.ask(tc)
+	}
 
 	ctx, run := m.beginRun("Executing: " + tc.Function.Name)
 	ag := m.agent
@@ -276,10 +284,15 @@ func (m *SimpleModel) handleToolDone(msg toolDoneMsg) tea.Cmd {
 	m.messages = append(m.messages, msg.message)
 	m.saveSession()
 	m.showToolResult(msg.call, msg.result)
+	return m.continueTools()
+}
 
+// continueTools runs the next tool, or returns to the model after the last one.
+func (m *SimpleModel) continueTools() tea.Cmd {
 	if len(m.pendingToolCalls) > 0 {
 		return m.executeNextTool()
 	}
+	m.deliverQueued()
 	return m.requestTurn()
 }
 
@@ -326,22 +339,28 @@ func (m *SimpleModel) CompactContext() tea.Cmd {
 	return tea.Batch(compact, loadingTick(run))
 }
 
-func (m *SimpleModel) handleCompactDone(msg compactDoneMsg) {
+func (m *SimpleModel) handleCompactDone(msg compactDoneMsg) tea.Cmd {
 	if msg.run != m.run {
-		return
+		return nil
 	}
 	m.endRun()
 	if msg.err != nil {
 		m.showError(msg.err)
-		return
+		m.returnQueued()
+		return nil
 	}
 	before := len(m.messages)
+	m.keepForUndo()
 	m.messages = msg.messages
 	m.saveSession()
 	m.statusMsg = "Ready"
 	m.AddDisplayContent(lipgloss.NewStyle().
 		Foreground(lipgloss.Color("#626262")).
 		Render(fmt.Sprintf("Context compacted: %d → %d messages", before, len(m.messages))), "")
+	if m.deliverQueued() {
+		return m.requestTurn()
+	}
+	return nil
 }
 
 // sanitizeForDisplay removes control characters, so that file contents and
@@ -372,7 +391,7 @@ func clipRunes(s string, n int) string {
 
 var exploringTools = map[string]bool{
 	"read_file": true, "list_directory": true, "find_files": true, "grep_files": true,
-	"get_diagnostics": true, "read_skill": true, "fetch_url": true, "get_tool_result": true,
+	"get_diagnostics": true, "read_skill": true, "fetch_url": true, "web_search": true, "get_tool_result": true,
 }
 
 func toolCallSummaryLines(tc api.ToolCall) []string {
@@ -453,6 +472,22 @@ func toolCallSummaryLines(tc api.ToolCall) []string {
 			return append(lines, "  └ Fetch URL: "+args.URL)
 		}
 		return append(lines, "  └ Fetch URL")
+	}
+	if tc.Function.Name == "web_search" {
+		var args struct {
+			Query string `json:"query"`
+		}
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err == nil && args.Query != "" {
+			return append(lines, "  └ Search the web: "+truncateForApproval(args.Query))
+		}
+		return append(lines, "  └ Search the web")
+	}
+	if tc.Function.Name == tools.AskUserTool {
+		lines[0] = "• Question"
+		if q, err := tools.ParseQuestion(tc.Function.Arguments); err == nil {
+			return append(lines, "  └ "+oneLine(q.Question))
+		}
+		return lines
 	}
 	if tc.Function.Name == "get_diagnostics" {
 		var args struct {
