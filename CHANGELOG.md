@@ -1,5 +1,16 @@
 # Changelog
 
+## [v2026.1225.0](https://github.com/tokuhirom/ashron/compare/v2026.309.2...v2026.1225.0) - 2026-12-25
+
+- fix(deps): update module charm.land/bubbletea/v2 to v2.0.9 by @renovate[bot] in https://github.com/tokuhirom/ashron/pull/184
+- chore(deps): update dependency golangci-lint to v2.13.2 by @renovate[bot] in https://github.com/tokuhirom/ashron/pull/166
+- chore(deps): update dependency lefthook to v2.1.12 - autoclosed by @renovate[bot] in https://github.com/tokuhirom/ashron/pull/167
+- feat: エージェントの中核を作り直し、MCPと非対話モードを追加 by @tokuhirom in https://github.com/tokuhirom/ashron/pull/189
+- ci: tagprをGitHub AppなしのGITHUB_TOKENで動かす by @tokuhirom in https://github.com/tokuhirom/ashron/pull/191
+- feat: サブエージェントとツールを強化し、依存関係を更新 by @tokuhirom in https://github.com/tokuhirom/ashron/pull/190
+- chore(deps): update actions/setup-go action to v7 by @renovate[bot] in https://github.com/tokuhirom/ashron/pull/188
+- ci: GitHub ActionsをコミットSHAでpin by @tokuhirom in https://github.com/tokuhirom/ashron/pull/192
+
 ## [v2026.309.2](https://github.com/tokuhirom/ashron/compare/v2026.309.1...v2026.309.2) - 2026-03-09
 - fix: show directory path in list_directory tool summary by @tokuhirom in https://github.com/tokuhirom/ashron/pull/158
 - docs: note to update toolCallSummaryLines when adding new tools by @tokuhirom in https://github.com/tokuhirom/ashron/pull/161
