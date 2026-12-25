@@ -102,9 +102,10 @@ func (s *Server) close() {
 		if sess.cancel != nil {
 			sess.cancel()
 		}
+		sess.agent.Subagents.CancelRunning()
 		sess.mcp.Close()
 	}
-	tools.CancelAllRunningSubagents()
+	tools.StopBackgroundCommands()
 }
 
 func (s *Server) handleLine(line string) {
@@ -267,7 +268,10 @@ func (s *Server) handleSessionPrompt(req Request) {
 		return
 	}
 	tools.ConfigureScratchpad(sess.agent.Scratchpad)
-	tools.ConfigureSubagentRuntime(sess.agent.SubagentRunner(&s.cfg.Tools))
+	tools.ConfigureSubagents(sess.agent.Subagents)
+	// The next prompt may be for a session in another directory, and nobody
+	// answers permission requests between prompts.
+	defer sess.agent.Subagents.CancelRunning()
 	if len(sess.messages) == 0 {
 		sess.messages = []api.Message{api.NewSystemMessage(agent.SystemPrompt(&s.cfg.Tools, skills.Discover()))}
 	}
@@ -296,6 +300,9 @@ func (s *Server) handleSessionPrompt(req Request) {
 				Type: "text", Text: tools.FitToolResult(tc.Function.Name, res.Output, 4000),
 			}}}
 			s.sendUpdate(sess.id, update)
+			if tc.Function.Name == "update_todos" && res.Error == nil {
+				s.sendPlan(sess.id, tc)
+			}
 		},
 		Approve: func(ctx context.Context, tc api.ToolCall) (bool, error) {
 			return s.requestPermission(ctx, sess, tc)
@@ -339,12 +346,19 @@ func (s *Server) newSession(id, cwd string, servers []MCPServer) *session {
 	}
 	manager := mcp.NewManager(configs, s.version)
 	exec := tools.NewExecutor(&s.cfg.Tools, tools.NewResultStore(), manager)
-	return &session{
+	sess := &session{
 		id:    id,
 		cwd:   cwd,
 		mcp:   manager,
 		agent: agent.New(s.apiClient, s.ctxCfg, exec, agent.NewPolicy(&s.cfg.Tools, cwd), tools.NewScratchpad()),
 	}
+	sess.agent.EnableSubagents(agent.SubagentConfig{
+		Config: s.cfg,
+		Approve: func(ctx context.Context, _ string, tc api.ToolCall) (bool, error) {
+			return s.requestPermission(ctx, sess, tc)
+		},
+	})
+	return sess
 }
 
 func toMap(pairs []NameValue) map[string]string {
@@ -375,6 +389,19 @@ func promptText(blocks []ContentBlock) string {
 
 func (s *Server) sendText(sessionID, text string) {
 	s.sendUpdate(sessionID, MessageChunk{SessionUpdate: "agent_message_chunk", Content: ContentBlock{Type: "text", Text: text}})
+}
+
+// sendPlan shows the todo list as the plan of the session.
+func (s *Server) sendPlan(sessionID string, tc api.ToolCall) {
+	todos, err := tools.ParseTodos(tc.Function.Arguments)
+	if err != nil {
+		return
+	}
+	entries := make([]PlanEntry, len(todos))
+	for i, t := range todos {
+		entries[i] = PlanEntry{Content: t.Content, Priority: "medium", Status: t.Status}
+	}
+	s.sendUpdate(sessionID, PlanUpdate{SessionUpdate: "plan", Entries: entries})
 }
 
 func (s *Server) sendUpdate(sessionID string, update any) {

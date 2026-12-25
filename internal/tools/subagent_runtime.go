@@ -11,11 +11,11 @@ var (
 	subagentManager *subagent.Manager
 )
 
-// ConfigureSubagentRuntime sets how subagents created from now on are run.
-func ConfigureSubagentRuntime(run subagent.Runner) {
+// ConfigureSubagents sets the manager that the subagent tools work with.
+func ConfigureSubagents(mgr *subagent.Manager) {
 	subagentMu.Lock()
 	defer subagentMu.Unlock()
-	subagentManager = subagent.NewManager(run)
+	subagentManager = mgr
 }
 
 func getSubagentManager() *subagent.Manager {
@@ -27,6 +27,7 @@ func getSubagentManager() *subagent.Manager {
 // SubagentSummary is a lightweight view of a running subagent for the TUI.
 type SubagentSummary struct {
 	ID       string
+	Agent    string
 	LastLine string
 }
 
@@ -40,7 +41,7 @@ func GetSubagentsSummary() []SubagentSummary {
 	raw := mgr.GetRunningSummary()
 	out := make([]SubagentSummary, len(raw))
 	for i, s := range raw {
-		out[i] = SubagentSummary{ID: s.ID, LastLine: s.LastLine}
+		out[i] = SubagentSummary{ID: s.ID, Agent: s.Agent, LastLine: s.LastLine}
 	}
 	return out
 }
@@ -52,15 +53,5 @@ func CancelAllRunningSubagents() int {
 	if mgr == nil {
 		return 0
 	}
-	snaps := mgr.List()
-	cancelled := 0
-	for _, s := range snaps {
-		if s.Status != subagent.AgentStatusRunning {
-			continue
-		}
-		if err := mgr.Close(s.ID); err == nil {
-			cancelled++
-		}
-	}
-	return cancelled
+	return mgr.CancelRunning()
 }

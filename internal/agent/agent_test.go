@@ -15,6 +15,7 @@ import (
 
 	"github.com/tokuhirom/ashron/internal/api"
 	"github.com/tokuhirom/ashron/internal/config"
+	"github.com/tokuhirom/ashron/internal/subagent"
 	"github.com/tokuhirom/ashron/internal/tools"
 )
 
@@ -182,7 +183,25 @@ func TestRunCancelLeavesValidConversation(t *testing.T) {
 	}
 }
 
-func TestSubagentCannotEdit(t *testing.T) {
+// spawn runs a subagent of the given kind to its end.
+func spawn(t *testing.T, a *Agent, def subagent.Definition, cfg SubagentConfig) subagent.AgentSnapshot {
+	t.Helper()
+	if cfg.Config == nil {
+		cfg.Config = &config.Config{}
+	}
+	a.EnableSubagents(cfg)
+	id, err := a.Subagents.Spawn(def, "do it")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, _, err := a.Subagents.Wait(id, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snap
+}
+
+func TestExploreSubagentCannotEdit(t *testing.T) {
 	a, model := newTestAgent(t,
 		calls(call("read_file", map[string]any{"path": "a.txt"}), call("write_file", map[string]any{"path": "b.txt", "content": "x"})),
 		text("report"))
@@ -190,10 +209,12 @@ func TestSubagentCannotEdit(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.Policy.SetMode(ModeAutoEdit)
-	run := a.SubagentRunner(&config.ToolsConfig{})
-	msgs, err := run(t.Context(), []api.Message{api.NewUserMessage("look")}, func(string) {})
-	if err != nil || msgs[len(msgs)-1].Content != "report" {
-		t.Fatalf("msgs %+v, err %v", msgs, err)
+	def, err := subagent.Find("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap := spawn(t, a, def, SubagentConfig{}); snap.LastOutput != "report" {
+		t.Fatalf("snapshot = %+v", snap)
 	}
 	if _, err := os.Stat("b.txt"); err == nil {
 		t.Error("the subagent wrote a file")
@@ -205,6 +226,76 @@ func TestSubagentCannotEdit(t *testing.T) {
 	}
 	if !strings.Contains(model.last()[3].Content, "hello") {
 		t.Errorf("the subagent could not read: %+v", model.last()[3])
+	}
+}
+
+func TestWorkerSubagentEditsAfterApproval(t *testing.T) {
+	a, _ := newTestAgent(t,
+		calls(call("write_file", map[string]any{"path": "yes.txt", "content": "x"}), call("write_file", map[string]any{"path": "no.txt", "content": "x"})),
+		text("done"))
+	def, err := subagent.Find("worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := spawn(t, a, def, SubagentConfig{Approve: func(_ context.Context, id string, tc api.ToolCall) (bool, error) {
+		if id != "subagent-1" {
+			t.Errorf("id = %q", id)
+		}
+		return strings.Contains(tc.Function.Arguments, "yes.txt"), nil
+	}})
+	if snap.Status != subagent.AgentStatusCompleted {
+		t.Fatalf("snapshot = %+v", snap)
+	}
+	if _, err := os.Stat("yes.txt"); err != nil {
+		t.Error("the approved edit is missing")
+	}
+	if _, err := os.Stat("no.txt"); err == nil {
+		t.Error("the rejected edit was applied")
+	}
+}
+
+func TestSubagentModelAndTools(t *testing.T) {
+	a, _ := newTestAgent(t)
+	other := &scriptedModel{t: t, replies: []func(http.ResponseWriter){text("from the other model")}}
+	srv := httptest.NewServer(other)
+	defer srv.Close()
+	cfg := &config.Config{
+		DefaultContext: config.ContextConfig{MaxTokens: 32768},
+		Providers:      map[string]config.ProviderConfig{"p": {BaseURL: srv.URL, Models: map[string]config.ModelConfig{"small": {Model: "small-1"}}}},
+	}
+	snap := spawn(t, a, subagent.Definition{Name: "x", Model: "small", Tools: []string{"read_*"}}, SubagentConfig{Config: cfg})
+	if snap.LastOutput != "from the other model" {
+		t.Fatalf("snapshot = %+v", snap)
+	}
+	if got := other.requests[0].Model; got != "small-1" {
+		t.Errorf("model = %q", got)
+	}
+	for _, d := range other.requests[0].Tools {
+		if !strings.HasPrefix(d.Function.Name, "read_") {
+			t.Errorf("unexpected tool %s", d.Function.Name)
+		}
+	}
+	if snap := spawn(t, a, subagent.Definition{Name: "x", Model: "nope"}, SubagentConfig{Config: cfg}); !strings.Contains(snap.LastError, "nope") {
+		t.Errorf("an unknown model must be reported: %+v", snap)
+	}
+}
+
+// A model that forgets its subagents is reminded once before it may finish.
+func TestRunRemindsOfUncollectedSubagents(t *testing.T) {
+	a, model := newTestAgent(t, text("too early"), text("final"))
+	a.EnableSubagents(SubagentConfig{Config: &config.Config{}})
+	a.Subagents.SetRunner(func(_ context.Context, task subagent.Task) ([]api.Message, error) {
+		return append(task.Messages, api.Message{Role: "assistant", Content: "report"}), nil
+	})
+	if _, err := a.Subagents.Spawn(subagent.Definition{Name: "explore"}, "look"); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := a.Run(t.Context(), start(), Events{})
+	if err != nil || msgs[len(msgs)-1].Content != "final" {
+		t.Fatalf("msgs %+v, err %v", msgs, err)
+	}
+	if last := model.last(); !strings.Contains(last[len(last)-1].Content, "subagent-1") {
+		t.Errorf("no reminder: %+v", last[len(last)-1])
 	}
 }
 

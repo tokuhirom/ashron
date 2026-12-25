@@ -61,6 +61,7 @@ func TestPolicyFilesystemBoundary(t *testing.T) {
 		{"grep_files", outside, false},
 		{"read_file", filepath.Join(workspace, "link", "f"), false},
 		{"read_file", filepath.Join(workspace, "..", "f"), false},
+		{"multi_edit", filepath.Join(outside, "f"), false},
 	} {
 		if got := p.AutoApproved(call(tt.tool, map[string]any{"path": tt.path})); got != tt.want {
 			t.Errorf("%s %s: got %v, want %v", tt.tool, tt.path, got, tt.want)
@@ -80,7 +81,7 @@ func TestPolicyModes(t *testing.T) {
 	workspace := t.TempDir()
 	t.Chdir(workspace)
 	p := NewPolicy(&config.ToolsConfig{}, workspace)
-	edit := call("write_file", map[string]any{"path": "a.go", "content": ""})
+	edit := call("multi_edit", map[string]any{"path": "a.go", "edits": []any{}})
 
 	if p.AutoApproved(edit) {
 		t.Error("default mode must ask for edits")
@@ -89,7 +90,7 @@ func TestPolicyModes(t *testing.T) {
 	if !p.AutoApproved(edit) {
 		t.Error("auto edit mode must accept edits")
 	}
-	if p.AutoApproved(call("write_file", map[string]any{"path": ".git/hooks/pre-commit"})) {
+	if p.AutoApproved(call("multi_edit", map[string]any{"path": ".git/hooks/pre-commit"})) {
 		t.Error("edits below .git must always ask")
 	}
 	if p.AutoApproved(command("ls")) {

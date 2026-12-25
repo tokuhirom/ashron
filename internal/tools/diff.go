@@ -42,6 +42,14 @@ func PreviewEdit(tc api.ToolCall) string {
 		if newContent, _, err = replaceText(oldContent, args); err != nil {
 			return ""
 		}
+	case "multi_edit":
+		var args MultiEditArgs
+		if json.Unmarshal(raw, &args) != nil {
+			return ""
+		}
+		if newContent, _, err = applyEdits(oldContent, args.Edits); err != nil {
+			return ""
+		}
 	case "replace_range":
 		var args ReplaceRangeArgs
 		if json.Unmarshal(raw, &args) != nil {

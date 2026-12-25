@@ -192,6 +192,11 @@ func (m *SimpleModel) handleTurnDone(msg turnDoneMsg) tea.Cmd {
 		return m.executeNextTool()
 	}
 
+	if reminder, ok := m.agent.SubagentReminder(); ok {
+		m.messages = append(m.messages, reminder)
+		return m.requestTurn()
+	}
+
 	if strings.TrimSpace(reply.Content) == "" {
 		m.AddDisplayContent(lipgloss.NewStyle().Foreground(lipgloss.Color("#FFA500")).Render("! The model returned an empty reply."))
 	}
@@ -402,6 +407,9 @@ func toolCallSummaryLines(tc api.ToolCall) []string {
 	if tc.Function.Name == "execute_command" {
 		var args tools.ExecuteCommandArgs
 		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err == nil && strings.TrimSpace(args.Command) != "" {
+			if args.Background {
+				lines[0] = "• Started in the background"
+			}
 			return append(lines, "  └ $ "+strings.TrimSpace(args.Command))
 		}
 		return append(lines, "  └ execute_command")
@@ -473,12 +481,38 @@ func toolCallSummaryLines(tc api.ToolCall) []string {
 		}
 		return append(lines, "  └ Get tool result")
 	}
-	if tc.Function.Name == "spawn_subagent" {
-		var args struct {
-			Prompt string `json:"prompt"`
+	if tc.Function.Name == "update_todos" {
+		todos, err := tools.ParseTodos(tc.Function.Arguments)
+		if err != nil {
+			return append(lines, "  └ Update todos")
 		}
+		lines[0] = "• Todos"
+		for _, t := range todos {
+			lines = append(lines, "    "+truncateForApproval(tools.FormatTodo(t)))
+		}
+		return lines
+	}
+	if tc.Function.Name == "command_output" || tc.Function.Name == "stop_command" {
+		label := "  └ Read background command"
+		if tc.Function.Name == "stop_command" {
+			label = "  └ Stop background command"
+		}
+		var args struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err == nil && args.ID != "" {
+			label += ": " + args.ID
+		}
+		return append(lines, label)
+	}
+	if tc.Function.Name == "spawn_subagent" {
+		var args tools.SpawnSubagentArgs
 		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err == nil && args.Prompt != "" {
-			return append(lines, "  └ Spawn subagent: "+truncateForApproval(args.Prompt))
+			label := "  └ Spawn subagent"
+			if args.Agent != "" {
+				label += " (" + args.Agent + ")"
+			}
+			return append(lines, label+": "+truncateForApproval(args.Prompt))
 		}
 		return append(lines, "  └ Spawn subagent")
 	}
@@ -492,11 +526,13 @@ func toolCallSummaryLines(tc api.ToolCall) []string {
 		return append(lines, "  └ Send subagent input")
 	}
 	if tc.Function.Name == "wait_subagent" {
-		var args struct {
-			ID string `json:"id"`
-		}
-		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err == nil && args.ID != "" {
-			return append(lines, "  └ Wait subagent: "+args.ID)
+		var args tools.WaitSubagentArgs
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err == nil {
+			ids := args.IDs
+			if args.ID != "" {
+				ids = append([]string{args.ID}, ids...)
+			}
+			return append(lines, "  └ Wait subagent: "+strings.Join(ids, ", "))
 		}
 		return append(lines, "  └ Wait subagent")
 	}

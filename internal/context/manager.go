@@ -46,6 +46,9 @@ func NewManager(cfg *config.ContextConfig) *Manager {
 	}
 }
 
+// Clone returns a manager with the same settings for another conversation.
+func (m *Manager) Clone() *Manager { return NewManager(m.config) }
+
 // SetTools records the tool definitions that accompany every request. MCP
 // servers in particular can take up a noticeable part of the context window.
 func (m *Manager) SetTools(defs []api.Tool) {

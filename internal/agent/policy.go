@@ -89,14 +89,8 @@ func (p *Policy) SetWorkspace(dir string) {
 	p.workspace = dir
 }
 
-var editTools = map[string]bool{
-	"write_file":         true,
-	"search_and_replace": true,
-	"replace_range":      true,
-}
-
 // IsEditTool reports whether the tool modifies files directly.
-func IsEditTool(name string) bool { return editTools[name] }
+func IsEditTool(name string) bool { return tools.IsEditTool(name) }
 
 // harmlessTools only touch the state of the session itself. Subagents are bound
 // by this same policy.
@@ -105,6 +99,10 @@ var harmlessTools = map[string]bool{
 	"scratchpad_read":     true,
 	"scratchpad_write":    true,
 	"memory_list":         true,
+	"update_todos":        true,
+	"command_output":      true,
+	"stop_command":        true,
+	"spawn_subagent":      true,
 	"list_subagents":      true,
 	"wait_subagent":       true,
 	"get_subagent_log":    true,
@@ -114,7 +112,7 @@ var harmlessTools = map[string]bool{
 
 // Denied returns why a tool call must not run at all, or "".
 func (p *Policy) Denied(tc api.ToolCall) string {
-	if p.Mode() == ModePlan && editTools[tc.Function.Name] {
+	if p.Mode() == ModePlan && IsEditTool(tc.Function.Name) {
 		return "plan mode is active, so files cannot be edited. Present the plan; the user leaves plan mode when they want it carried out."
 	}
 	return ""
@@ -142,7 +140,7 @@ func (p *Policy) AutoApproved(tc api.ToolCall) bool {
 	if name == "execute_command" {
 		return p.commandApproved(tc)
 	}
-	if editTools[name] {
+	if IsEditTool(name) {
 		if touchesGitDir(tc) {
 			return false // hooks and config in .git run code later
 		}
@@ -255,10 +253,10 @@ func (p *Policy) AllowForSession(tc api.ToolCall) string {
 		p.mu.Lock()
 		p.fs[access.Kind][access.Scope] = true
 		p.mu.Unlock()
-		if editTools[tc.Function.Name] {
+		if IsEditTool(tc.Function.Name) {
 			return fmt.Sprintf("%s access below %s", access.Kind, access.Scope)
 		}
-	} else if editTools[tc.Function.Name] {
+	} else if IsEditTool(tc.Function.Name) {
 		return ""
 	}
 	key := callKey(tc)
@@ -315,7 +313,7 @@ func (p *Policy) ExternalAccess(tc api.ToolCall) (access Access, outside bool, e
 	case "read_file", "get_diagnostics":
 	case "list_directory", "find_files", "grep_files":
 		isDir = true
-	case "write_file", "search_and_replace", "replace_range":
+	case "write_file", "search_and_replace", "multi_edit", "replace_range":
 		kind = AccessWrite
 	case "execute_command":
 		// The sandbox makes the working directory writable.

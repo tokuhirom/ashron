@@ -3,15 +3,18 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/tokuhirom/ashron/internal/api"
 	"github.com/tokuhirom/ashron/internal/config"
+	"github.com/tokuhirom/ashron/internal/subagent"
 )
 
 type SpawnSubagentArgs struct {
 	Prompt string `json:"prompt"`
+	Agent  string `json:"agent,omitempty"`
 }
 
 type SubagentIDArgs struct {
@@ -24,8 +27,9 @@ type SendSubagentInputArgs struct {
 }
 
 type WaitSubagentArgs struct {
-	ID             string `json:"id"`
-	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
+	ID             string   `json:"id,omitempty"`
+	IDs            []string `json:"ids,omitempty"`
+	TimeoutSeconds int      `json:"timeout_seconds,omitempty"`
 }
 
 func SpawnSubagent(_ *config.ToolsConfig, toolCallID string, argsJSON string) api.ToolResult {
@@ -44,7 +48,11 @@ func SpawnSubagent(_ *config.ToolsConfig, toolCallID string, argsJSON string) ap
 		return result
 	}
 
-	id, err := mgr.Spawn(args.Prompt)
+	def, err := subagent.Find(args.Agent)
+	if err != nil {
+		return errorResult(toolCallID, err)
+	}
+	id, err := mgr.Spawn(def, args.Prompt)
 	if err != nil {
 		result.Error = err
 		result.Output = fmt.Sprintf("Error: %v", err)
@@ -96,15 +104,38 @@ func WaitSubagent(ctx context.Context, _ *config.ToolsConfig, toolCallID string,
 	}
 	timeout := time.Duration(args.TimeoutSeconds) * time.Second
 	if timeout <= 0 {
-		timeout = 2 * time.Minute
+		timeout = 10 * time.Minute
 	}
-	snap, timedOut, err := mgr.WaitContext(ctx, args.ID, timeout)
-	if err != nil {
-		result.Error = err
-		result.Output = fmt.Sprintf("Error: %v", err)
-		return result
+	ids := args.IDs
+	if args.ID != "" {
+		ids = append([]string{args.ID}, ids...)
 	}
-	payload := map[string]any{
+	if len(ids) == 0 {
+		return errorResult(toolCallID, errors.New("ids is required"))
+	}
+
+	deadline := time.Now().Add(timeout)
+	payloads := make([]map[string]any, len(ids))
+	for i, id := range ids {
+		// The rest are still worth a look when the time is up.
+		snap, timedOut, err := mgr.WaitContext(ctx, id, max(time.Until(deadline), time.Millisecond))
+		if err != nil {
+			return errorResult(toolCallID, err)
+		}
+		payloads[i] = waitPayload(snap, timedOut)
+	}
+	var b []byte
+	if len(args.IDs) == 0 {
+		b, _ = json.Marshal(payloads[0])
+	} else {
+		b, _ = json.Marshal(payloads)
+	}
+	result.Output = string(b)
+	return result
+}
+
+func waitPayload(snap subagent.AgentSnapshot, timedOut bool) map[string]any {
+	return map[string]any{
 		"id":         snap.ID,
 		"status":     snap.Status,
 		"timed_out":  timedOut,
@@ -113,9 +144,6 @@ func WaitSubagent(ctx context.Context, _ *config.ToolsConfig, toolCallID string,
 		"created_at": snap.CreatedAt,
 		"updated_at": snap.UpdatedAt,
 	}
-	b, _ := json.Marshal(payload)
-	result.Output = string(b)
-	return result
 }
 
 func ListSubagents(_ *config.ToolsConfig, toolCallID string, _ string) api.ToolResult {

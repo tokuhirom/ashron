@@ -52,7 +52,7 @@ func TestManagerSpawnWaitAndSendInput(t *testing.T) {
 	defer server.Close()
 
 	mgr := newTestManager(t, server.URL)
-	id, err := mgr.Spawn("first prompt")
+	id, err := mgr.Spawn(Definition{Name: "explore"}, "first prompt")
 	if err != nil {
 		t.Fatalf("Spawn error: %v", err)
 	}
@@ -98,7 +98,7 @@ func TestManagerWaitTimeoutAndRunningSummary(t *testing.T) {
 	defer server.Close()
 
 	mgr := newTestManager(t, server.URL)
-	id, err := mgr.Spawn("slow prompt")
+	id, err := mgr.Spawn(Definition{Name: "explore"}, "slow prompt")
 	if err != nil {
 		t.Fatalf("Spawn error: %v", err)
 	}
@@ -139,7 +139,7 @@ func TestManagerCloseCancelsAndRemovesAgent(t *testing.T) {
 	defer server.Close()
 
 	mgr := newTestManager(t, server.URL)
-	id, err := mgr.Spawn("cancel me")
+	id, err := mgr.Spawn(Definition{Name: "explore"}, "cancel me")
 	if err != nil {
 		t.Fatalf("Spawn error: %v", err)
 	}
@@ -167,12 +167,13 @@ func newTestManager(t *testing.T, baseURL string) *Manager {
 	model := &config.ModelConfig{Model: "dummy-model", Temperature: 0}
 	ctxCfg := &config.ContextConfig{MaxMessages: 50, MaxTokens: 4096, CompactionRatio: 0.9, AutoCompact: true}
 	client := api.NewClient(provider, model, ctxCfg)
-	return NewManager(func(ctx context.Context, msgs []api.Message, onText func(string)) ([]api.Message, error) {
+	return NewManager(func(ctx context.Context, task Task) ([]api.Message, error) {
+		msgs := task.Messages
 		stream, err := client.StreamChatCompletionWithTools(ctx, msgs, nil)
 		if err != nil {
 			return msgs, err
 		}
-		c, err := api.Collect(stream, onText)
+		c, err := api.Collect(stream, task.OnText)
 		if err != nil {
 			return msgs, err
 		}
@@ -242,4 +243,31 @@ func newSubagentCancelableServer(t *testing.T) *httptest.Server {
 		}
 		<-r.Context().Done()
 	}))
+}
+
+func TestManagerLimitsAndCancelsRunning(t *testing.T) {
+	mgr := NewManager(func(ctx context.Context, task Task) ([]api.Message, error) {
+		<-ctx.Done()
+		return task.Messages, ctx.Err()
+	})
+	for range maxRunning {
+		if _, err := mgr.Spawn(Definition{Name: "explore"}, "x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := mgr.Spawn(Definition{Name: "explore"}, "x"); err == nil {
+		t.Error("expected an error above the limit")
+	}
+	if n := len(mgr.List()); n != maxRunning {
+		t.Errorf("%d subagents listed", n)
+	}
+	if n := len(mgr.Uncollected()); n != maxRunning {
+		t.Errorf("%d uncollected", n)
+	}
+	if n := len(mgr.Uncollected()); n != 0 {
+		t.Errorf("%d reported twice", n)
+	}
+	if n := mgr.CancelRunning(); n != maxRunning || len(mgr.List()) != 0 {
+		t.Errorf("cancelled %d", n)
+	}
 }

@@ -117,6 +117,14 @@ func NewCommandRegistry() *CommandRegistry {
 					return m.RenderMCP(args)
 				},
 			},
+			"/agents": {
+				Name:        "/agents",
+				Description: "List the kinds of subagents and those of this session",
+				Body: func(cr *CommandRegistry, m *SimpleModel, args []string) tea.Cmd {
+					m.showAgents()
+					return nil
+				},
+			},
 			"/skills": {
 				Name:        "/skills",
 				Description: "List locally available skills",

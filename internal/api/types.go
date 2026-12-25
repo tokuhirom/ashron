@@ -79,8 +79,14 @@ type FunctionParameters struct {
 }
 
 type FunctionProperty struct {
-	Type        string `json:"type"`
-	Description string `json:"description"`
+	Type        string   `json:"type"`
+	Description string   `json:"description,omitempty"`
+	Enum        []string `json:"enum,omitempty"`
+	// Items describes the elements of an array.
+	Items *FunctionProperty `json:"items,omitempty"`
+	// Properties and Required describe an object.
+	Properties map[string]FunctionProperty `json:"properties,omitempty"`
+	Required   []string                    `json:"required,omitempty"`
 }
 
 // ToolCall represents a function call request from the model.

@@ -32,7 +32,7 @@ func CompactToolResultForHistory(toolName, output string) string {
 		return compactSearchResult(output, searchHistoryLimit)
 	case "list_directory":
 		return compactForHistory(output, defaultToolHistoryLimit)
-	case "execute_command":
+	case "execute_command", "command_output":
 		return compactCommandResult(output, commandHistoryLimit)
 	case "read_file":
 		return compactForHistory(output, readFileHistoryLimit)

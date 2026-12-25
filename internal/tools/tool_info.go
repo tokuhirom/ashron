@@ -121,6 +121,31 @@ func GetAllTools() []ToolInfo {
 			callback: SearchAndReplace,
 		},
 		{
+			Name:        "multi_edit",
+			Description: "Make several replacements in one file at once. Each edit follows the rules of search_and_replace and sees the result of the edits before it. If one fails, none is applied. Use this instead of repeated search_and_replace calls on the same file.",
+			Parameters: api.FunctionParameters{
+				Type: "object",
+				Properties: map[string]api.FunctionProperty{
+					"path": {Type: "string", Description: "The file path to edit"},
+					"edits": {
+						Type:        "array",
+						Description: "The replacements, in order",
+						Items: &api.FunctionProperty{
+							Type: "object",
+							Properties: map[string]api.FunctionProperty{
+								"search":      {Type: "string", Description: "The exact text to replace, without line number prefixes"},
+								"replace":     {Type: "string", Description: "The replacement text"},
+								"replace_all": {Type: "boolean", Description: "Replace every occurrence instead of requiring a unique match (default: false)"},
+							},
+							Required: []string{"search", "replace"},
+						},
+					},
+				},
+				Required: []string{"path", "edits"},
+			},
+			callback: MultiEdit,
+		},
+		{
 			Name:        "replace_range",
 			Description: "Replace a 1-based inclusive line range in a file. Line numbers shift after every edit, so read the file again before the next replace_range.",
 			Parameters: api.FunctionParameters{
@@ -149,7 +174,7 @@ func GetAllTools() []ToolInfo {
 		},
 		{
 			Name:        "execute_command",
-			Description: "Run a shell command with sh -c and return its combined output and exit status. Each call is a new shell: the directory and variables do not carry over. The command has no terminal and no input, so use non-interactive flags. Do not start servers in the foreground.",
+			Description: "Run a shell command with sh -c and return its combined output and exit status. Each call is a new shell: the directory and variables do not carry over. The command has no terminal and no input, so use non-interactive flags. Start servers, watchers and other commands that do not end by themselves with background set.",
 			Parameters: api.FunctionParameters{
 				Type: "object",
 				Properties: map[string]api.FunctionProperty{
@@ -169,10 +194,62 @@ func GetAllTools() []ToolInfo {
 						Type:        "integer",
 						Description: "Stop the command after this many seconds (default and maximum: the configured command_timeout)",
 					},
+					"background": {
+						Type:        "boolean",
+						Description: "Return at once and leave the command running. Read its output with command_output and end it with stop_command (default: false)",
+					},
 				},
 				Required: []string{"command"},
 			},
 			ctxCallback: ExecuteCommand,
+		},
+		{
+			Name:        "command_output",
+			Description: "Return what a background command has printed since the last call, and whether it is still running. Without an id, list the background commands.",
+			Parameters: api.FunctionParameters{
+				Type: "object",
+				Properties: map[string]api.FunctionProperty{
+					"id":           {Type: "string", Description: "ID of the background command, e.g. bg-1"},
+					"wait_seconds": {Type: "integer", Description: "Wait up to this many seconds for new output (default: 0, maximum: 60)"},
+				},
+				Required: []string{},
+			},
+			ctxCallback: CommandOutput,
+		},
+		{
+			Name:        "stop_command",
+			Description: "Stop a background command and everything it started. Stop the ones you no longer need before you finish.",
+			Parameters: api.FunctionParameters{
+				Type: "object",
+				Properties: map[string]api.FunctionProperty{
+					"id": {Type: "string", Description: "ID of the background command, e.g. bg-1"},
+				},
+				Required: []string{"id"},
+			},
+			callback: StopCommand,
+		},
+		{
+			Name:        "update_todos",
+			Description: "Keep the todo list of the current task, which the user sees. Use it for work with three or more steps: send the whole list when you start, and again whenever a step is started or completed. Keep exactly one step in_progress.",
+			Parameters: api.FunctionParameters{
+				Type: "object",
+				Properties: map[string]api.FunctionProperty{
+					"todos": {
+						Type:        "array",
+						Description: "The complete list, replacing the previous one",
+						Items: &api.FunctionProperty{
+							Type: "object",
+							Properties: map[string]api.FunctionProperty{
+								"content": {Type: "string", Description: "The step, in a few words"},
+								"status":  {Type: "string", Enum: []string{"pending", "in_progress", "completed"}},
+							},
+							Required: []string{"content", "status"},
+						},
+					},
+				},
+				Required: []string{"todos"},
+			},
+			callback: UpdateTodos,
 		},
 		{
 			Name:        "find_files",
@@ -245,13 +322,17 @@ func GetAllTools() []ToolInfo {
 		},
 		{
 			Name:        "spawn_subagent",
-			Description: "Start a subagent that works in the background with its own context window. It can read and search files but cannot edit them, and it knows nothing about this conversation, so the prompt must contain everything it needs. Use it for broad research whose details you do not need, then call wait_subagent for its report.",
+			Description: "Start a subagent that works in the background with its own context window. The agent parameter selects what kind; the system prompt lists them. It knows nothing about this conversation, so the prompt must contain everything it needs. Use subagents for broad research whose details you do not need, and for independent pieces of work that can run in parallel, but never let two of them change the same files. Collect the outcome with wait_subagent.",
 			Parameters: api.FunctionParameters{
 				Type: "object",
 				Properties: map[string]api.FunctionProperty{
 					"prompt": {
 						Type:        "string",
-						Description: "Initial prompt for the subagent",
+						Description: "The complete task, including paths, constraints and what to report",
+					},
+					"agent": {
+						Type:        "string",
+						Description: "Kind of subagent, e.g. explore (default, read-only) or worker (can edit files)",
 					},
 				},
 				Required: []string{"prompt"},
@@ -279,20 +360,21 @@ func GetAllTools() []ToolInfo {
 		},
 		{
 			Name:        "wait_subagent",
-			Description: "Wait for a subagent to finish and return its latest status/output",
+			Description: "Wait until all given subagents have finished, and return the status and final report of each",
 			Parameters: api.FunctionParameters{
 				Type: "object",
 				Properties: map[string]api.FunctionProperty{
-					"id": {
-						Type:        "string",
-						Description: "Subagent ID",
+					"ids": {
+						Type:        "array",
+						Description: "Subagent IDs",
+						Items:       &api.FunctionProperty{Type: "string"},
 					},
 					"timeout_seconds": {
 						Type:        "integer",
-						Description: "How many seconds to wait (default: 120)",
+						Description: "How many seconds to wait (default: 600)",
 					},
 				},
-				Required: []string{"id"},
+				Required: []string{"ids"},
 			},
 			ctxCallback: WaitSubagent,
 		},

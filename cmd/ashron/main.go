@@ -237,6 +237,7 @@ func runPrint(cfg *config.Config, sess *session.Session) error {
 	servers := mcp.NewManager(cfg.MCPServers, version)
 	defer servers.Close()
 	defer tools.CancelAllRunningSubagents()
+	defer tools.StopBackgroundCommands()
 
 	scratchpad := tools.NewScratchpad()
 	policy := agent.NewPolicy(&cfg.Tools, cwd)
@@ -247,7 +248,8 @@ func runPrint(cfg *config.Config, sess *session.Session) error {
 		tools.NewExecutor(&cfg.Tools, tools.NewResultStore(), servers), policy, scratchpad)
 	ag.MaxTurns = cli.MaxTurns
 	tools.ConfigureScratchpad(scratchpad)
-	tools.ConfigureSubagentRuntime(ag.SubagentRunner(&cfg.Tools))
+	ag.EnableSubagents(agent.SubagentConfig{Config: cfg})
+	tools.ConfigureSubagents(ag.Subagents)
 
 	var messages []api.Message
 	if sess != nil {

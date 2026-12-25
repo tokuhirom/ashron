@@ -68,6 +68,7 @@ type ExecuteCommandArgs struct {
 	WorkingDir  string `json:"working_dir,omitempty"`
 	SandboxMode string `json:"sandbox_mode,omitempty"`
 	Timeout     int    `json:"timeout_seconds,omitempty"`
+	Background  bool   `json:"background,omitempty"`
 }
 
 // ExecuteCommand runs a shell command until it exits, times out, or ctx is
@@ -92,6 +93,10 @@ func ExecuteCommand(parent context.Context, config *config.ToolsConfig, toolCall
 
 	if strings.TrimSpace(command) == "" {
 		return errorResult(toolCallID, errors.New("command is required"))
+	}
+
+	if args.Background {
+		return startBackground(parent, config, toolCallID, args)
 	}
 
 	timeout := config.CommandTimeout

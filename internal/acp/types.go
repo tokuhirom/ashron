@@ -124,6 +124,18 @@ type SessionUpdateParams struct {
 	Update    any    `json:"update"`
 }
 
+// PlanUpdate shows the steps of the current task.
+type PlanUpdate struct {
+	SessionUpdate string      `json:"sessionUpdate"` // "plan"
+	Entries       []PlanEntry `json:"entries"`
+}
+
+type PlanEntry struct {
+	Content  string `json:"content"`
+	Priority string `json:"priority"` // high, medium or low
+	Status   string `json:"status"`   // pending, in_progress or completed
+}
+
 type MessageChunk struct {
 	SessionUpdate string       `json:"sessionUpdate"` // "agent_message_chunk"
 	Content       ContentBlock `json:"content"`
