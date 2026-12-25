@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/auth"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/tokuhirom/ashron/internal/api"
@@ -25,11 +26,19 @@ import (
 
 const defaultStartupTimeout = 30 * time.Second
 
+// States of a server.
+const (
+	StateConnecting = "connecting"
+	StateConnected  = "connected"
+	StateFailed     = "failed"
+	StateNeedsLogin = "needs login"
+)
+
 // Status describes one configured server.
 type Status struct {
 	Name  string
-	State string // "connecting", "connected" or "failed"
-	Error string
+	State string // one of the State constants
+	Error string // may also be set for a connected server
 	Tools []string
 }
 
@@ -45,6 +54,7 @@ type server struct {
 	name   string
 	cfg    config.MCPServerConfig
 	client *sdk.Client
+	auth   *authorizer // nil if the server does not use OAuth
 
 	// connectMu serializes connection attempts.
 	connectMu sync.Mutex
@@ -71,6 +81,7 @@ func NewManager(servers map[string]config.MCPServerConfig, version string) *Mana
 			name:   name,
 			cfg:    cfg,
 			client: sdk.NewClient(&sdk.Implementation{Name: "ashron", Version: version}, nil),
+			auth:   newAuthorizer(name, cfg),
 		})
 	}
 	sort.Slice(m.servers, func(i, j int) bool { return m.servers[i].name < m.servers[j].name })
@@ -149,15 +160,21 @@ func (m *Manager) Status() []Status {
 	out := make([]Status, 0, len(m.servers))
 	for _, s := range m.servers {
 		s.mu.Lock()
-		st := Status{Name: s.name, State: "connecting"}
+		st := Status{Name: s.name, State: StateConnecting}
+		loginErr := s.auth.loginError()
 		switch {
 		case s.session != nil:
-			st.State = "connected"
+			st.State = StateConnected
 			for _, d := range s.catalog.defs {
 				st.Tools = append(st.Tools, d.Function.Name)
 			}
+			if loginErr != nil {
+				st.Error = loginErr.Error()
+			}
+		case s.err != nil && loginErr != nil:
+			st.State, st.Error = StateNeedsLogin, loginErr.Error()
 		case s.err != nil:
-			st.State, st.Error = "failed", s.err.Error()
+			st.State, st.Error = StateFailed, s.err.Error()
 		}
 		s.mu.Unlock()
 		out = append(out, st)
@@ -216,7 +233,8 @@ func (s *server) connect(ctx context.Context) (*sdk.ClientSession, error) {
 		return session, nil
 	}
 
-	session, cat, err := s.dial(ctx)
+	s.auth.setNeeded(nil)
+	session, cat, err := s.dial(ctx, s.auth.handler())
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -246,7 +264,7 @@ func (s *server) connect(ctx context.Context) (*sdk.ClientSession, error) {
 	return session, nil
 }
 
-func (s *server) dial(ctx context.Context) (*sdk.ClientSession, catalog, error) {
+func (s *server) dial(ctx context.Context, oauth auth.OAuthHandler) (*sdk.ClientSession, catalog, error) {
 	timeout := s.cfg.StartupTimeout
 	if timeout <= 0 {
 		timeout = defaultStartupTimeout
@@ -258,6 +276,8 @@ func (s *server) dial(ctx context.Context) (*sdk.ClientSession, catalog, error) 
 	fail := func(err error) (*sdk.ClientSession, catalog, error) {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			err = fmt.Errorf("not ready within %v (startup_timeout)", timeout)
+		} else if loginErr := s.auth.loginError(); loginErr != nil {
+			err = loginErr
 		}
 		if tail := strings.TrimSpace(stderr.String()); tail != "" {
 			err = fmt.Errorf("%w\n%s", err, tail)
@@ -265,7 +285,7 @@ func (s *server) dial(ctx context.Context) (*sdk.ClientSession, catalog, error) 
 		return nil, catalog{}, err
 	}
 
-	transport, err := s.transport(stderr)
+	transport, err := s.transport(stderr, oauth)
 	if err != nil {
 		return fail(err)
 	}
@@ -284,15 +304,16 @@ func (s *server) dial(ctx context.Context) (*sdk.ClientSession, catalog, error) 
 	return session, cat, nil
 }
 
-func (s *server) transport(stderr *tailBuffer) (sdk.Transport, error) {
+func (s *server) transport(stderr *tailBuffer, oauth auth.OAuthHandler) (sdk.Transport, error) {
 	if s.cfg.URL != "" {
-		endpoint, err := url.Parse(s.cfg.URL)
+		client, err := httpClient(s.cfg)
 		if err != nil {
-			return nil, fmt.Errorf("invalid url: %w", err)
+			return nil, err
 		}
 		return &sdk.StreamableClientTransport{
 			Endpoint:             s.cfg.URL,
-			HTTPClient:           &http.Client{Transport: &headerTransport{headers: s.cfg.Headers, host: endpoint.Host}},
+			HTTPClient:           client,
+			OAuthHandler:         oauth,
 			DisableStandaloneSSE: true, // only requests and responses are used
 		}, nil
 	}
@@ -309,12 +330,28 @@ func (s *server) transport(stderr *tailBuffer) (sdk.Transport, error) {
 
 func (s *server) close() {
 	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	s.auth.cancelLogin()
+	s.disconnect()
+}
+
+func (s *server) disconnect() {
+	s.mu.Lock()
 	session := s.session
-	s.session, s.closed = nil, true
+	s.session = nil
 	s.mu.Unlock()
 	if session != nil {
 		_ = session.Close()
 	}
+}
+
+func httpClient(cfg config.MCPServerConfig) (*http.Client, error) {
+	endpoint, err := url.Parse(cfg.URL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid url: %w", err)
+	}
+	return &http.Client{Transport: &headerTransport{headers: cfg.Headers, host: endpoint.Host}}, nil
 }
 
 // headerTransport adds the configured headers, but only for the configured

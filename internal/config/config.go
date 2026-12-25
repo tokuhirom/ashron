@@ -100,6 +100,7 @@ type MCPServerConfig struct {
 	WorkingDir     string
 	StartupTimeout time.Duration
 	CallTimeout    time.Duration
+	OAuth          MCPOAuthConfig
 }
 
 // rawConfig mirrors Config but uses string for Duration fields to support YAML parsing.
@@ -180,6 +181,7 @@ type rawMCPServerConfig struct {
 	WorkingDir     string            `yaml:"working_dir"`
 	StartupTimeout string            `yaml:"startup_timeout"`
 	CallTimeout    string            `yaml:"call_timeout"`
+	OAuth          rawMCPOAuth       `yaml:"oauth"`
 }
 
 func Load() (*Config, error) {
@@ -410,6 +412,10 @@ func convertMCPServers(raw map[string]rawMCPServerConfig) (map[string]MCPServerC
 		if err != nil {
 			return nil, fmt.Errorf("invalid mcp_servers.%s.call_timeout: %w", name, err)
 		}
+		oauth, err := cfg.OAuth.convert(cfg)
+		if err != nil {
+			return nil, fmt.Errorf("invalid mcp_servers.%s.oauth: %w", name, err)
+		}
 		out[name] = MCPServerConfig{
 			Command:        cfg.Command,
 			Args:           append([]string(nil), cfg.Args...),
@@ -419,6 +425,7 @@ func convertMCPServers(raw map[string]rawMCPServerConfig) (map[string]MCPServerC
 			WorkingDir:     cfg.WorkingDir,
 			StartupTimeout: startupTimeout,
 			CallTimeout:    callTimeout,
+			OAuth:          oauth,
 		}
 	}
 	return out, nil
@@ -608,6 +615,8 @@ default_context:
 #     url: https://example.com/mcp
 #     headers:
 #       Authorization: Bearer ${EXAMPLE_TOKEN}
+#   with_login: # log in with: ashron --mcp-login with_login
+#     url: https://mcp.example.com/mcp
 
 # Enable debug logging (writes logs under $XDG_DATA_HOME/ashron/logs)
 debug: false
