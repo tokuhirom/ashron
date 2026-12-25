@@ -1,10 +1,11 @@
 package tools
 
 import (
+	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,79 +14,80 @@ import (
 	"github.com/tokuhirom/ashron/internal/config"
 )
 
+const (
+	defaultReadLines  = 2000
+	maxReadLineLength = 2000
+)
+
 type ReadFileArgs struct {
-	Path string `json:"path"`
+	Path   string `json:"path"`
+	Offset int    `json:"offset"`
+	Limit  int    `json:"limit"`
 }
 
-func ReadFile(config *config.ToolsConfig, toolCallID string, argsJson string) api.ToolResult {
-	result := api.ToolResult{
-		ToolCallID: toolCallID,
-	}
-
-	// TODO: support read offset
+// ReadFile returns numbered lines of a text file.
+func ReadFile(cfg *config.ToolsConfig, toolCallID string, argsJSON string) api.ToolResult {
 	var args ReadFileArgs
-	if err := json.Unmarshal([]byte(argsJson), &args); err != nil {
-		slog.Error("Failed to parse tool arguments",
-			slog.Any("error", err),
-			slog.Any("arguments", args))
-		result.Error = fmt.Errorf("invalid arguments: %w", err)
-		result.Output = fmt.Sprintf("Error: Failed to parse arguments - %v", err)
-		return result
+	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+		return errorResult(toolCallID, fmt.Errorf("invalid arguments: %w", err))
 	}
-
-	path := args.Path
-
-	// Clean and validate path
-	path = filepath.Clean(path)
-
-	// Read file
+	if strings.TrimSpace(args.Path) == "" {
+		return errorResult(toolCallID, errors.New("path is required"))
+	}
+	path := filepath.Clean(args.Path)
+	st, err := os.Stat(path)
+	if err != nil {
+		return errorResult(toolCallID, err)
+	}
+	if st.IsDir() {
+		return errorResult(toolCallID, fmt.Errorf("%s is a directory; use list_directory", path))
+	}
+	if !st.Mode().IsRegular() {
+		return errorResult(toolCallID, fmt.Errorf("%s is not a regular file", path))
+	}
 	file, err := os.Open(path)
 	if err != nil {
-		result.Error = err
-		result.Output = fmt.Sprintf("Error reading file: %v", err)
-		return result
+		return errorResult(toolCallID, err)
 	}
-	defer func() {
-		if err := file.Close(); err != nil {
-			slog.Error("failed to close file",
-				slog.String("path", path),
-				slog.Any("error", err))
+	defer func() { _ = file.Close() }()
+
+	reader := bufio.NewReaderSize(file, 64*1024)
+	if head, _ := reader.Peek(8000); isBinary(head) {
+		return errorResult(toolCallID, fmt.Errorf("%s is a binary file (%d bytes)", path, st.Size()))
+	}
+
+	start := max(args.Offset, 1)
+	limit := args.Limit
+	if limit <= 0 {
+		limit = defaultReadLines
+	}
+
+	var out strings.Builder
+	lineNo := 0
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return errorResult(toolCallID, err)
 		}
-	}()
-
-	// Limit file size
-	limited := &io.LimitedReader{
-		R: file,
-		N: int64(config.MaxOutputSize),
+		if line != "" {
+			lineNo++
+			if lineNo >= start {
+				if lineNo >= start+limit || out.Len() > cfg.MaxOutputSize {
+					fmt.Fprintf(&out, "[more lines follow; continue with offset=%d]\n", lineNo)
+					break
+				}
+				fmt.Fprintf(&out, "%6d\t%s\n", lineNo, clipLine(strings.TrimRight(line, "\r\n"), maxReadLineLength))
+			}
+		}
+		if err != nil {
+			break
+		}
 	}
-
-	content, err := io.ReadAll(limited)
-	if err != nil {
-		result.Error = err
-		result.Output = fmt.Sprintf("Error reading file content: %v", err)
-		return result
+	if out.Len() == 0 {
+		if lineNo == 0 {
+			return api.ToolResult{ToolCallID: toolCallID, Output: "[empty file]"}
+		}
+		return errorResult(toolCallID, fmt.Errorf("offset %d is past the end of the file (%d lines)", start, lineNo))
 	}
-
-	result.Output = string(content)
-	if limited.N == 0 {
-		result.Output += fmt.Sprintf("\n\n[File truncated at %d bytes]", config.MaxOutputSize)
-	}
-
-	// Log with truncated content for readability
-	lines := strings.Split(string(content), "\n")
-	if len(lines) > 5 {
-		truncatedLog := strings.Join(lines[:5], "\n")
-		slog.Info("File read completed",
-			slog.String("path", path),
-			slog.Int("totalLines", len(lines)),
-			slog.Int("totalBytes", len(content)),
-			slog.String("preview", truncatedLog+"\n[... truncated in log, full content returned]"))
-	} else {
-		slog.Info("File read completed",
-			slog.String("path", path),
-			slog.Int("totalBytes", len(content)),
-			slog.String("content", string(content)))
-	}
-
-	return result
+	return api.ToolResult{ToolCallID: toolCallID, Output: out.String()}
 }

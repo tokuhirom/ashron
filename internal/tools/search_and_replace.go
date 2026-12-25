@@ -16,6 +16,8 @@ type SearchAndReplaceArgs struct {
 	Path    string `json:"path"`
 	Search  string `json:"search"`
 	Replace string `json:"replace"`
+	// ReplaceAll must be set to change more than one occurrence.
+	ReplaceAll bool `json:"replace_all"`
 }
 
 func SearchAndReplace(_ *config.ToolsConfig, toolCallID string, argsJSON string) api.ToolResult {
@@ -47,14 +49,10 @@ func SearchAndReplace(_ *config.ToolsConfig, toolCallID string, argsJSON string)
 		return result
 	}
 
-	occurrences := strings.Count(string(oldContent), args.Search)
-	if occurrences == 0 {
-		result.Error = fmt.Errorf("search text not found")
-		result.Output = "Error: search text not found"
-		return result
+	newContent, occurrences, err := replaceText(string(oldContent), args)
+	if err != nil {
+		return errorResult(toolCallID, err)
 	}
-
-	newContent := strings.ReplaceAll(string(oldContent), args.Search, args.Replace)
 	change, err := AnalyzeWriteFileChange(path, newContent)
 	if err != nil {
 		result.Error = err
@@ -83,4 +81,48 @@ func SearchAndReplace(_ *config.ToolsConfig, toolCallID string, argsJSON string)
 		result.Output += "\nNote: content is unchanged"
 	}
 	return result
+}
+
+// replaceText applies the edit to content and returns the number of
+// replacements. Ambiguous edits are rejected rather than guessed.
+func replaceText(content string, args SearchAndReplaceArgs) (string, int, error) {
+	search, replace := args.Search, args.Replace
+	occurrences := strings.Count(content, search)
+	if occurrences == 0 && strings.Contains(content, "\r\n") && !strings.Contains(search, "\r\n") {
+		// read_file shows CRLF files without the \r, so accept that and keep
+		// the file's line endings.
+		search = strings.ReplaceAll(search, "\n", "\r\n")
+		replace = strings.ReplaceAll(strings.ReplaceAll(replace, "\r\n", "\n"), "\n", "\r\n")
+		occurrences = strings.Count(content, search)
+	}
+	switch {
+	case occurrences == 0:
+		return "", 0, fmt.Errorf("search text not found%s", nearMatchHint(content, args.Search))
+	case occurrences > 1 && !args.ReplaceAll:
+		return "", 0, fmt.Errorf("search text matches %d places; include more surrounding lines to make it unique, or set replace_all", occurrences)
+	}
+	return strings.ReplaceAll(content, search, replace), occurrences, nil
+}
+
+// nearMatchHint points at a place that matches when whitespace is ignored,
+// which is the most common reason for a failed edit.
+func nearMatchHint(content, search string) string {
+	want := splitLines(strings.TrimSpace(search))
+	lines := splitLines(content)
+	if len(want) == 0 {
+		return ""
+	}
+	for i := 0; i+len(want) <= len(lines); i++ {
+		matched := true
+		for j := range want {
+			if strings.TrimSpace(lines[i+j]) != strings.TrimSpace(want[j]) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return fmt.Sprintf("; lines %d-%d differ only in whitespace, read them again and copy them exactly", i+1, i+len(want))
+		}
+	}
+	return "; read the file again, it may have changed"
 }

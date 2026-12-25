@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"context"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -53,9 +52,7 @@ func TestCancelCurrentRequestPersists(t *testing.T) {
 
 	m := newE2EModel(t, server.URL)
 	m.messages = append(m.messages, api.NewUserMessage("unsaved before cancel"))
-	m.loading = true
-	_, cancel := context.WithCancel(context.Background())
-	m.cancelAPICall = cancel
+	m.beginRun("test")
 
 	m.cancelCurrentRequest()
 

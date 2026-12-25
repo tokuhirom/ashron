@@ -1,11 +1,10 @@
 package tools
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -13,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/tokuhirom/ashron/internal/api"
 	"github.com/tokuhirom/ashron/internal/config"
@@ -67,9 +67,12 @@ type ExecuteCommandArgs struct {
 	Command     string `json:"command"`
 	WorkingDir  string `json:"working_dir,omitempty"`
 	SandboxMode string `json:"sandbox_mode,omitempty"`
+	Timeout     int    `json:"timeout_seconds,omitempty"`
 }
 
-func ExecuteCommand(config *config.ToolsConfig, toolCallID string, argsJson string) api.ToolResult {
+// ExecuteCommand runs a shell command until it exits, times out, or ctx is
+// cancelled. In the latter two cases everything it started is killed.
+func ExecuteCommand(parent context.Context, config *config.ToolsConfig, toolCallID string, argsJson string) api.ToolResult {
 	result := api.ToolResult{
 		ToolCallID: toolCallID,
 	}
@@ -87,7 +90,15 @@ func ExecuteCommand(config *config.ToolsConfig, toolCallID string, argsJson stri
 	command := args.Command
 	workingDir := args.WorkingDir
 
-	ctx, cancel := context.WithTimeout(context.Background(), config.CommandTimeout)
+	if strings.TrimSpace(command) == "" {
+		return errorResult(toolCallID, errors.New("command is required"))
+	}
+
+	timeout := config.CommandTimeout
+	if t := time.Duration(args.Timeout) * time.Second; t > 0 && (timeout <= 0 || t < timeout) {
+		timeout = t
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	cmd, backend, err := buildShellCommand(ctx, config, args, command, workingDir)
@@ -106,88 +117,102 @@ func ExecuteCommand(config *config.ToolsConfig, toolCallID string, argsJson stri
 	setCmdProgress(command)
 	defer clearCmdProgress()
 
-	var fullBuf bytes.Buffer
-	pr, pw := io.Pipe()
-	cmd.Stdout = pw
-	cmd.Stderr = pw
+	killProcessGroupOnCancel(cmd)
+	// A background process may keep the output pipe open after the shell has
+	// exited; don't wait for it forever.
+	cmd.WaitDelay = 2 * time.Second
 
-	if err := cmd.Start(); err != nil {
-		result.Error = fmt.Errorf("failed to start command: %w", err)
-		result.Output = fmt.Sprintf("Error: %v", err)
-		return result
+	out := newCommandOutput(config.MaxOutputSize)
+	cmd.Stdout = out
+	cmd.Stderr = out
+
+	runErr := cmd.Run()
+	result.Output = out.String()
+
+	status := ""
+	switch {
+	case parent.Err() != nil:
+		status = "interrupted by the user"
+		result.Error = parent.Err()
+	case ctx.Err() != nil:
+		status = fmt.Sprintf("timed out after %v and was killed", timeout)
+		result.Error = fmt.Errorf("command %s", status)
+	case errors.Is(runErr, exec.ErrWaitDelay):
+		status = "exited, but left a background process running"
+	case runErr != nil:
+		status = runErr.Error() // "exit status N", or why it did not start
+		result.Error = runErr
+	}
+	if status != "" {
+		result.Output = strings.TrimRight(result.Output, "\n") + "\n[command " + status + "]"
+		result.Output = strings.TrimLeft(result.Output, "\n")
+	} else if strings.TrimSpace(result.Output) == "" {
+		result.Output = "[command succeeded with no output]"
 	}
 
-	// Read output lines, feeding both the live display and the full buffer.
-	var readErr error
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		buf := make([]byte, 4096)
-		lineAccum := ""
-		for {
-			n, rerr := pr.Read(buf)
-			if n > 0 {
-				chunk := string(buf[:n])
-				fullBuf.WriteString(chunk)
-				combined := lineAccum + chunk
-				parts := strings.Split(combined, "\n")
-				for _, part := range parts[:len(parts)-1] {
-					appendCmdLine(part)
-				}
-				lineAccum = parts[len(parts)-1]
-			}
-			if rerr != nil {
-				if rerr != io.EOF {
-					readErr = rerr
-				}
-				break
-			}
-		}
-		if lineAccum != "" {
-			appendCmdLine(lineAccum)
-		}
-	}()
-
-	waitErr := cmd.Wait()
-	_ = pw.Close()
-	<-done
-	_ = readErr
-
-	out := fullBuf.Bytes()
-	if len(out) > config.MaxOutputSize {
-		out = out[:config.MaxOutputSize]
-		out = append(out, []byte(fmt.Sprintf("\n\n[Output truncated at %d bytes]", config.MaxOutputSize))...)
-	}
-	result.Output = string(out)
-
-	if ctx.Err() == context.DeadlineExceeded {
-		result.Error = fmt.Errorf("command timed out after %v", config.CommandTimeout)
-		if result.Output == "" {
-			result.Output = fmt.Sprintf("Error: Command timed out after %v", config.CommandTimeout)
-		}
-		slog.Error("Command execution timed out",
-			slog.String("command", command),
-			slog.Duration("timeout", config.CommandTimeout))
-		return result
-	}
-
-	if waitErr != nil {
-		result.Error = waitErr
-		if result.Output == "" {
-			result.Output = fmt.Sprintf("Command failed: %v", waitErr)
-		}
-		slog.Error("Command execution failed",
-			slog.String("command", command),
-			slog.String("error", waitErr.Error()),
-			slog.String("output", result.Output))
-		return result
-	}
-
-	slog.Info("Command execution completed",
+	slog.Info("Command execution finished",
 		slog.String("command", command),
-		slog.String("output", result.Output))
-
+		slog.String("status", status),
+		slog.Int("outputBytes", len(result.Output)))
 	return result
+}
+
+// commandOutput collects command output within a fixed memory budget, keeping
+// the beginning and the end, and feeds complete lines to the live progress view.
+type commandOutput struct {
+	limit   int
+	head    []byte
+	tail    []byte
+	dropped int
+	line    []byte
+}
+
+func newCommandOutput(limit int) *commandOutput {
+	if limit <= 0 {
+		limit = 50000
+	}
+	return &commandOutput{limit: limit}
+}
+
+// Write never fails. os/exec serializes calls when stdout and stderr share a writer.
+func (o *commandOutput) Write(p []byte) (int, error) {
+	rest := p
+	if room := o.limit/2 - len(o.head); room > 0 {
+		n := min(room, len(rest))
+		o.head = append(o.head, rest[:n]...)
+		rest = rest[n:]
+	}
+	o.tail = append(o.tail, rest...)
+	if over := len(o.tail) - o.limit/2; over > o.limit/2 { // trim in batches
+		o.tail = append(o.tail[:0], o.tail[over:]...)
+		o.dropped += over
+	}
+
+	for _, b := range p {
+		switch {
+		case b == '\n':
+			appendCmdLine(string(o.line))
+			o.line = o.line[:0]
+		case b == '\r': // progress bars redraw the line
+			o.line = o.line[:0]
+		case len(o.line) < 500:
+			o.line = append(o.line, b)
+		}
+	}
+	return len(p), nil
+}
+
+func (o *commandOutput) String() string {
+	tail, dropped := o.tail, o.dropped
+	if over := len(tail) - o.limit/2; over > 0 {
+		tail, dropped = tail[over:], dropped+over
+	}
+	if dropped == 0 {
+		return strings.ToValidUTF8(string(o.head)+string(tail), "\uFFFD")
+	}
+	return strings.ToValidUTF8(string(o.head), "") +
+		fmt.Sprintf("\n\n[%d bytes of output omitted]\n\n", dropped) +
+		strings.ToValidUTF8(string(tail), "")
 }
 
 func buildShellCommand(
@@ -203,6 +228,10 @@ func buildShellCommand(
 	if err != nil {
 		return nil, "", err
 	}
+	workspace, err := os.Getwd()
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to determine working directory: %w", err)
+	}
 
 	if sandboxMode == "off" {
 		cmd := exec.CommandContext(ctx, "sh", "-c", command)
@@ -212,9 +241,9 @@ func buildShellCommand(
 
 	switch runtime.GOOS {
 	case "darwin":
-		return buildDarwinSandboxCommand(ctx, command, absWorkingDir)
+		return buildDarwinSandboxCommand(ctx, command, workspace, absWorkingDir)
 	case "linux":
-		return buildLinuxSandboxCommand(ctx, command, absWorkingDir)
+		return buildLinuxSandboxCommand(ctx, command, workspace, absWorkingDir)
 	default:
 		cmd := exec.CommandContext(ctx, "sh", "-c", command)
 		cmd.Dir = absWorkingDir
@@ -258,54 +287,102 @@ func resolveWorkingDir(workingDir string) (string, error) {
 	return absWorkingDir, nil
 }
 
-func buildDarwinSandboxCommand(ctx context.Context, command string, absWorkingDir string) (*exec.Cmd, string, error) {
+func buildDarwinSandboxCommand(ctx context.Context, command, workspace, absWorkingDir string) (*exec.Cmd, string, error) {
 	if _, err := exec.LookPath("sandbox-exec"); err != nil {
 		return nil, "", fmt.Errorf("sandbox-exec is required on macOS but was not found in PATH")
 	}
 
-	profile := buildDarwinSandboxProfile(absWorkingDir)
+	cacheDir, env := sandboxCache()
+	profile := buildDarwinSandboxProfile(workspace, absWorkingDir, cacheDir)
 	cmd := exec.CommandContext(ctx, "sandbox-exec", "-p", profile, "sh", "-c", command)
 	cmd.Dir = absWorkingDir
+	cmd.Env = append(append(os.Environ(), "TMPDIR=/tmp"), env...)
 	return cmd, "sandbox-exec", nil
 }
 
-func buildDarwinSandboxProfile(absWorkingDir string) string {
-	escapedWorkingDir := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(absWorkingDir)
+func buildDarwinSandboxProfile(writableDirs ...string) string {
+	escape := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+	var writable strings.Builder
+	for _, dir := range writableDirs {
+		if dir == "" {
+			continue
+		}
+		fmt.Fprintf(&writable, "\n    (subpath \"%s\")", escape.Replace(dir))
+		// The kernel matches resolved paths.
+		if real, err := filepath.EvalSymlinks(dir); err == nil && real != dir {
+			fmt.Fprintf(&writable, "\n    (subpath \"%s\")", escape.Replace(real))
+		}
+	}
 	return fmt.Sprintf(`(version 1)
 (deny default)
 (import "system.sb")
 (allow process*)
-(allow signal (target self))
+(allow signal (target same-sandbox))
 (allow sysctl-read)
 (allow network*)
 (allow file-read*)
-(allow file-write*
-    (subpath "%s")
+(allow file-write*%s
     (subpath "/tmp")
     (subpath "/private/tmp")
-    (subpath "/var/tmp"))`, escapedWorkingDir)
+    (subpath "/var/tmp")
+    (subpath "/private/var/tmp"))`, writable.String())
 }
 
-func buildLinuxSandboxCommand(ctx context.Context, command string, absWorkingDir string) (*exec.Cmd, string, error) {
+func buildLinuxSandboxCommand(ctx context.Context, command, workspace, absWorkingDir string) (*exec.Cmd, string, error) {
 	if _, err := exec.LookPath("bwrap"); err != nil {
-		return nil, "", fmt.Errorf("bwrap is required on Linux but was not found in PATH")
+		return nil, "", fmt.Errorf("the sandbox needs bwrap, which is not installed. Ask the user to install the bubblewrap package, or retry with sandbox_mode \"off\" (the user will be asked to approve)")
 	}
 
+	// Later mounts cover earlier ones, so the order matters: / first, then the
+	// special filesystems, then the writable directories (which may be in /tmp).
 	args := []string{
 		"--die-with-parent",
 		"--new-session",
+		"--unshare-pid",
+		"--ro-bind", "/", "/",
 		"--proc", "/proc",
 		"--dev", "/dev",
-		"--ro-bind", "/", "/",
-		"--bind", absWorkingDir, absWorkingDir,
-		"--chdir", absWorkingDir,
 		"--tmpfs", "/tmp",
 		"--tmpfs", "/var/tmp",
-		"--setenv", "HOME", absWorkingDir,
+		"--bind", workspace, workspace,
+	}
+	if absWorkingDir != workspace {
+		args = append(args, "--bind", absWorkingDir, absWorkingDir)
+	}
+	cacheDir, env := sandboxCache()
+	if cacheDir != "" {
+		args = append(args, "--bind", cacheDir, cacheDir)
+	}
+	args = append(args,
+		"--chdir", absWorkingDir,
 		"--setenv", "TMPDIR", "/tmp",
 		"sh", "-c", command,
-	}
+	)
 	cmd := exec.CommandContext(ctx, "bwrap", args...)
 	cmd.Dir = absWorkingDir
+	cmd.Env = append(os.Environ(), env...)
 	return cmd, "bwrap", nil
+}
+
+// sandboxCache returns a persistent directory that sandboxed commands may write
+// to, and the environment that points build tools at it. The home directory is
+// read-only in the sandbox, and tools like go and npm fail without a cache. A
+// separate cache keeps sandboxed commands from tampering with the user's own.
+func sandboxCache() (dir string, env []string) {
+	base, err := os.UserCacheDir()
+	if err != nil {
+		return "", nil
+	}
+	dir = filepath.Join(base, "ashron", "sandbox")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		slog.Warn("Failed to create the sandbox cache directory", slog.Any("error", err))
+		return "", nil
+	}
+	return dir, []string{
+		"XDG_CACHE_HOME=" + dir,
+		"GOCACHE=" + filepath.Join(dir, "go-build"),
+		"GOMODCACHE=" + filepath.Join(dir, "go-mod"),
+		"npm_config_cache=" + filepath.Join(dir, "npm"),
+		"PIP_CACHE_DIR=" + filepath.Join(dir, "pip"),
+	}
 }

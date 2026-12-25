@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -153,5 +155,68 @@ func TestConvertConfigParsesMCPServers(t *testing.T) {
 	}
 	if cfg.Tools.MCPServers["filesystem"].Command != "npx" {
 		t.Fatalf("tools config should also include mcp servers")
+	}
+}
+
+func loadString(t *testing.T, content string) (*Config, error) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	if err := os.MkdirAll(filepath.Join(dir, "ashron"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ashron", "ashron.yaml"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return Load()
+}
+
+func TestOpenAIKeyIsOnlySentToOpenAI(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "sk-env")
+	t.Setenv("OTHER_KEY", "other")
+	cfg, err := loadString(t, `
+default: {provider: third, model: m}
+providers:
+  openai: {base_url: "https://api.openai.com/v1"}
+  work: {base_url: "https://api.openai.com/v1", api_key: explicit}
+  third: {base_url: "https://example.com/v1", models: {m: {model: m}}}
+  env: {base_url: "https://example.com/v1", api_key: "${OTHER_KEY}"}
+  dollar: {base_url: "https://example.com/v1", api_key: "a$b"}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"openai": "sk-env", "work": "explicit", "third": "", "env": "other", "dollar": "a$b"} {
+		if got := cfg.Providers[name].APIKey; got != want {
+			t.Errorf("%s: key = %q, want %q", name, got, want)
+		}
+	}
+}
+
+func TestLoadRejectsMistakes(t *testing.T) {
+	for name, content := range map[string]string{
+		"provider type":       "providers: {p: {type: nope}}",
+		"MCP without target":  "mcp_servers: {s: {args: [x]}}",
+		"MCP with two":        "mcp_servers: {s: {command: x, url: 'http://x'}}",
+		"MCP invalid timeout": "mcp_servers: {s: {command: x, call_timeout: soon}}",
+	} {
+		if _, err := loadString(t, content); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}
+
+func TestDefaultConfigIsUsable(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("OPENAI_API_KEY", "sk-env")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cfg.ActiveModel(); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -37,7 +37,7 @@ func TestCompactToolResultForHistory_ReadFileUsesLargerLimit(t *testing.T) {
 func TestCompactSearchResult_ShortOutput(t *testing.T) {
 	t.Parallel()
 	in := "file1.go:10:match\nfile2.go:20:match"
-	got := CompactToolResultForHistory("search_files", in)
+	got := CompactToolResultForHistory("find_files", in)
 	if got != in {
 		t.Fatalf("short search output should be unchanged, got: %q", got)
 	}
@@ -47,11 +47,11 @@ func TestCompactSearchResult_TruncatesLong(t *testing.T) {
 	t.Parallel()
 	// Generate many search result lines
 	var lines []string
-	for i := 0; i < 500; i++ {
+	for i := 0; i < 2000; i++ {
 		lines = append(lines, "file.go:"+strings.Repeat("x", 20)+":match line content here")
 	}
 	in := strings.Join(lines, "\n")
-	got := CompactToolResultForHistory("search_files", in)
+	got := CompactToolResultForHistory("find_files", in)
 	if len(got) >= len(in) {
 		t.Fatalf("expected shorter output, got %d bytes (original %d)", len(got), len(in))
 	}
@@ -86,7 +86,7 @@ func TestCompactCommandResult_ShortOutput(t *testing.T) {
 func TestCompactCommandResult_TruncatesWithEqualSplit(t *testing.T) {
 	t.Parallel()
 	// Head part + tail part (where errors typically appear)
-	head := strings.Repeat("a", 7000)
+	head := strings.Repeat("a", commandHistoryLimit+1000)
 	tail := "ERROR: something failed\n"
 	in := head + tail
 	got := CompactToolResultForHistory("execute_command", in)
@@ -105,7 +105,7 @@ func TestCompactCommandResult_TruncatesWithEqualSplit(t *testing.T) {
 func TestCompactToolResultForHistory_GrepFilesUsesSearchStrategy(t *testing.T) {
 	t.Parallel()
 	var lines []string
-	for i := 0; i < 500; i++ {
+	for i := 0; i < 2000; i++ {
 		lines = append(lines, "result"+strings.Repeat("y", 20))
 	}
 	in := strings.Join(lines, "\n")

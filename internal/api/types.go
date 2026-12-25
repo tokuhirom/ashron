@@ -2,7 +2,6 @@ package api
 
 import (
 	"encoding/json"
-	"time"
 )
 
 // ResponseFormat specifies the output format for the model response.
@@ -12,25 +11,27 @@ type ResponseFormat struct {
 
 // ChatCompletionRequest represents a chat completion API request
 type ChatCompletionRequest struct {
-	Model             string          `json:"model"`
-	Messages          []Message       `json:"messages"`
-	Temperature       float32         `json:"temperature,omitempty"`
-	TopP              float32         `json:"top_p,omitempty"`
-	MinP              float32         `json:"min_p,omitempty"`
-	TopK              int             `json:"top_k,omitempty"`
-	FrequencyPenalty  float32         `json:"frequency_penalty,omitempty"`
-	PresencePenalty   float32         `json:"presence_penalty,omitempty"`
-	Stop              []string        `json:"stop,omitempty"`
-	MaxTokens         int             `json:"max_tokens,omitempty"`
-	Stream            bool            `json:"stream,omitempty"`
-	Tools             []Tool          `json:"tools,omitempty"`
-	ToolChoice        interface{}     `json:"tool_choice,omitempty"`
-	StreamOptions     *StreamOptions  `json:"stream_options,omitempty"`
-	ResponseFormat    *ResponseFormat `json:"response_format,omitempty"`
-	Seed              *int            `json:"seed,omitempty"`
-	ParallelToolCalls *bool           `json:"parallel_tool_calls,omitempty"`
-	ReasoningEffort   string          `json:"reasoning_effort,omitempty"`
-	User              string          `json:"user,omitempty"`
+	Model            string    `json:"model"`
+	Messages         []Message `json:"messages"`
+	Temperature      float32   `json:"temperature,omitempty"`
+	TopP             float32   `json:"top_p,omitempty"`
+	MinP             float32   `json:"min_p,omitempty"`
+	TopK             int       `json:"top_k,omitempty"`
+	FrequencyPenalty float32   `json:"frequency_penalty,omitempty"`
+	PresencePenalty  float32   `json:"presence_penalty,omitempty"`
+	Stop             []string  `json:"stop,omitempty"`
+	MaxTokens        int       `json:"max_tokens,omitempty"`
+	// MaxCompletionTokens replaces MaxTokens on api.openai.com.
+	MaxCompletionTokens int             `json:"max_completion_tokens,omitempty"`
+	Stream              bool            `json:"stream,omitempty"`
+	Tools               []Tool          `json:"tools,omitempty"`
+	ToolChoice          interface{}     `json:"tool_choice,omitempty"`
+	StreamOptions       *StreamOptions  `json:"stream_options,omitempty"`
+	ResponseFormat      *ResponseFormat `json:"response_format,omitempty"`
+	Seed                *int            `json:"seed,omitempty"`
+	ParallelToolCalls   *bool           `json:"parallel_tool_calls,omitempty"`
+	ReasoningEffort     string          `json:"reasoning_effort,omitempty"`
+	User                string          `json:"user,omitempty"`
 }
 
 // StreamOptions controls streaming behavior
@@ -44,6 +45,16 @@ type Message struct {
 	Content    string     `json:"content"`
 	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string     `json:"tool_call_id,omitempty"`
+
+	// ReasoningContent is the separate chain-of-thought field emitted by some
+	// OpenAI-compatible providers (DeepSeek, Kimi, ...). They require it to be
+	// echoed back while a tool loop is in progress. See NormalizeMessages.
+	ReasoningContent string `json:"reasoning_content,omitempty"`
+
+	// ResponseItems holds the raw output items of an OpenAI Responses API turn
+	// (including encrypted reasoning) so they can be replayed verbatim. It is
+	// persisted with the session but never sent to chat-completions providers.
+	ResponseItems []json.RawMessage `json:"response_items,omitempty"`
 }
 
 // Tool represents a function that can be called by the model
@@ -54,9 +65,11 @@ type Tool struct {
 
 // FunctionDef defines a function that can be called
 type FunctionDef struct {
-	Name        string             `json:"name"`
-	Description string             `json:"description"`
-	Parameters  FunctionParameters `json:"parameters"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	// Parameters is a JSON Schema object: FunctionParameters for built-in tools,
+	// or the schema published by an MCP server.
+	Parameters any `json:"parameters"`
 }
 
 type FunctionParameters struct {
@@ -119,6 +132,13 @@ type StreamResponse struct {
 	Model   string   `json:"model"`
 	Choices []Choice `json:"choices"`
 	Usage   *Usage   `json:"usage,omitempty"`
+
+	// Error is set by providers that report failures inside a 200 stream.
+	Error *APIError `json:"error,omitempty"`
+
+	// ResponseItems carries completed Responses API output items; it is filled
+	// in by the Responses adapter, never by the wire format.
+	ResponseItems []json.RawMessage `json:"-"`
 }
 
 // Error response from the API
@@ -151,11 +171,16 @@ func (m Message) MarshalJSON() ([]byte, error) {
 		Content    *string    `json:"content"`
 		ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
 		ToolCallID string     `json:"tool_call_id,omitempty"`
+
+		ReasoningContent string            `json:"reasoning_content,omitempty"`
+		ResponseItems    []json.RawMessage `json:"response_items,omitempty"`
 	}
 	p := plain{
-		Role:       m.Role,
-		ToolCalls:  m.ToolCalls,
-		ToolCallID: m.ToolCallID,
+		Role:             m.Role,
+		ToolCalls:        m.ToolCalls,
+		ToolCallID:       m.ToolCallID,
+		ReasoningContent: m.ReasoningContent,
+		ResponseItems:    m.ResponseItems,
 	}
 	if m.Content != "" || len(m.ToolCalls) == 0 {
 		p.Content = &m.Content
@@ -187,12 +212,4 @@ func NewToolMessage(toolCallID, content string) Message {
 		Content:    content,
 		ToolCallID: toolCallID,
 	}
-}
-
-// ChatSession manages the conversation state
-type ChatSession struct {
-	Messages     []Message
-	TotalTokens  int
-	CreatedAt    time.Time
-	LastActivity time.Time
 }

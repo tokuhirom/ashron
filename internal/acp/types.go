@@ -7,17 +7,17 @@ import "encoding/json"
 // Request is an incoming JSON-RPC request or notification from the client.
 type Request struct {
 	JSONRPC string          `json:"jsonrpc"`
-	ID      *int64          `json:"id,omitempty"`
+	ID      json.RawMessage `json:"id,omitempty"` // number or string, echoed as is
 	Method  string          `json:"method"`
 	Params  json.RawMessage `json:"params,omitempty"`
 }
 
 // Response is sent back to the client for a request.
 type Response struct {
-	JSONRPC string    `json:"jsonrpc"`
-	ID      *int64    `json:"id"`
-	Result  any       `json:"result,omitempty"`
-	Error   *RPCError `json:"error,omitempty"`
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  any             `json:"result,omitempty"`
+	Error   *RPCError       `json:"error,omitempty"`
 }
 
 // Notification is a one-way message with no id.
@@ -33,13 +33,6 @@ type OutgoingRequest struct {
 	ID      int64  `json:"id"`
 	Method  string `json:"method"`
 	Params  any    `json:"params"`
-}
-
-// ClientResponse is a response from the client to one of our outgoing requests.
-type ClientResponse struct {
-	ID     *int64          `json:"id"`
-	Result json.RawMessage `json:"result,omitempty"`
-	Error  *RPCError       `json:"error,omitempty"`
 }
 
 // RPCError follows the JSON-RPC 2.0 error format.
@@ -68,7 +61,25 @@ type InitializeResult struct {
 }
 
 type SessionNewParams struct {
-	CWD string `json:"cwd"`
+	CWD        string      `json:"cwd"`
+	MCPServers []MCPServer `json:"mcpServers"`
+}
+
+// MCPServer is a server the editor wants the agent to use. Type is empty for
+// stdio servers.
+type MCPServer struct {
+	Type    string      `json:"type"`
+	Name    string      `json:"name"`
+	Command string      `json:"command"`
+	Args    []string    `json:"args"`
+	Env     []NameValue `json:"env"`
+	URL     string      `json:"url"`
+	Headers []NameValue `json:"headers"`
+}
+
+type NameValue struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
 }
 
 type SessionNewResult struct {
@@ -76,12 +87,30 @@ type SessionNewResult struct {
 }
 
 type SessionPromptParams struct {
-	SessionID string `json:"sessionId"`
-	Prompt    string `json:"prompt"`
+	SessionID string         `json:"sessionId"`
+	Prompt    []ContentBlock `json:"prompt"`
 }
 
+// ContentBlock is a piece of a prompt or message.
+type ContentBlock struct {
+	Type string `json:"type"`
+	Text string `json:"text,omitempty"`
+	// type "resource_link"
+	Name string `json:"name,omitempty"`
+	URI  string `json:"uri,omitempty"`
+	// type "resource"
+	Resource *EmbeddedResource `json:"resource,omitempty"`
+}
+
+type EmbeddedResource struct {
+	URI  string `json:"uri"`
+	Text string `json:"text,omitempty"`
+}
+
+// SessionPromptResult ends a prompt turn. StopReason is one of end_turn,
+// max_tokens, max_turn_requests, refusal and cancelled.
 type SessionPromptResult struct {
-	StopReason string `json:"stopReason"` // "completed", "cancelled", "error"
+	StopReason string `json:"stopReason"`
 }
 
 type SessionCancelParams struct {
@@ -91,44 +120,54 @@ type SessionCancelParams struct {
 // session/update notification types
 
 type SessionUpdateParams struct {
-	SessionID string        `json:"sessionId"`
-	Update    SessionUpdate `json:"update"`
+	SessionID string `json:"sessionId"`
+	Update    any    `json:"update"`
 }
 
-type SessionUpdate struct {
-	SessionUpdate string `json:"sessionUpdate"`
-	// agent_message_chunk
-	Chunk string `json:"chunk,omitempty"`
-	// tool_call / tool_call_update
-	ToolCallID string `json:"toolCallId,omitempty"`
-	Title      string `json:"title,omitempty"`
-	Status     string `json:"status,omitempty"` // "pending", "in_progress", "completed", "failed"
+type MessageChunk struct {
+	SessionUpdate string       `json:"sessionUpdate"` // "agent_message_chunk"
+	Content       ContentBlock `json:"content"`
+}
+
+// ToolCallUpdate is used for tool_call and tool_call_update notifications, and
+// (without SessionUpdate) in permission requests.
+type ToolCallUpdate struct {
+	SessionUpdate string             `json:"sessionUpdate,omitempty"`
+	ToolCallID    string             `json:"toolCallId"`
+	Title         string             `json:"title,omitempty"`
+	Kind          string             `json:"kind,omitempty"`
+	Status        string             `json:"status,omitempty"` // "pending", "in_progress", "completed", "failed"
+	Content       []ToolCallContent  `json:"content,omitempty"`
+	Locations     []ToolCallLocation `json:"locations,omitempty"`
+	RawInput      json.RawMessage    `json:"rawInput,omitempty"`
+}
+
+type ToolCallContent struct {
+	Type    string       `json:"type"` // "content"
+	Content ContentBlock `json:"content"`
+}
+
+type ToolCallLocation struct {
+	Path string `json:"path"`
 }
 
 // session/request_permission types
 
 type PermissionOption struct {
-	ID    string `json:"id"`
-	Title string `json:"title"`
-}
-
-type PermissionToolCall struct {
-	ToolCallID  string `json:"toolCallId"`
-	Title       string `json:"title"`
-	Description string `json:"description,omitempty"`
+	OptionID string `json:"optionId"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"` // "allow_once", "allow_always", "reject_once", "reject_always"
 }
 
 type RequestPermissionParams struct {
 	SessionID string             `json:"sessionId"`
-	ToolCall  PermissionToolCall `json:"toolCall"`
+	ToolCall  ToolCallUpdate     `json:"toolCall"`
 	Options   []PermissionOption `json:"options"`
 }
 
-type PermissionOutcomeSelected struct {
-	Outcome  string `json:"outcome"`
-	OptionID string `json:"optionId"`
-}
-
-type PermissionOutcomeCancelled struct {
-	Outcome string `json:"outcome"`
+type RequestPermissionResult struct {
+	Outcome struct {
+		Outcome  string `json:"outcome"` // "selected" or "cancelled"
+		OptionID string `json:"optionId"`
+	} `json:"outcome"`
 }

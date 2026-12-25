@@ -1,4 +1,4 @@
-package tui
+package api
 
 import (
 	"strings"

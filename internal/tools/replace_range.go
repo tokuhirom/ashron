@@ -53,22 +53,9 @@ func ReplaceRange(_ *config.ToolsConfig, toolCallID string, argsJSON string) api
 		return result
 	}
 	oldContent := string(oldContentBytes)
-	oldLines := splitLines(oldContent)
-	if args.EndLine > len(oldLines) {
-		result.Error = fmt.Errorf("line range out of bounds: file has %d lines", len(oldLines))
-		result.Output = fmt.Sprintf("Error: line range out of bounds: file has %d lines", len(oldLines))
-		return result
-	}
-
-	replacementLines := splitLines(args.Content)
-	prefix := append([]string(nil), oldLines[:args.StartLine-1]...)
-	suffix := append([]string(nil), oldLines[args.EndLine:]...)
-	newLines := append(prefix, replacementLines...)
-	newLines = append(newLines, suffix...)
-
-	newContent := strings.Join(newLines, "\n")
-	if strings.HasSuffix(oldContent, "\n") {
-		newContent += "\n"
+	newContent, err := replaceLines(oldContent, args)
+	if err != nil {
+		return errorResult(toolCallID, err)
 	}
 
 	change, err := AnalyzeWriteFileChange(path, newContent)
@@ -100,4 +87,21 @@ func ReplaceRange(_ *config.ToolsConfig, toolCallID string, argsJSON string) api
 		result.Output += "\nNote: content is unchanged"
 	}
 	return result
+}
+
+// replaceLines replaces the 1-based inclusive line range given in args.
+func replaceLines(content string, args ReplaceRangeArgs) (string, error) {
+	lines := splitLines(content)
+	if args.StartLine < 1 || args.EndLine < args.StartLine || args.EndLine > len(lines) {
+		return "", fmt.Errorf("line range out of bounds: file has %d lines", len(lines))
+	}
+	newLines := append([]string(nil), lines[:args.StartLine-1]...)
+	newLines = append(newLines, splitLines(args.Content)...)
+	newLines = append(newLines, lines[args.EndLine:]...)
+
+	out := strings.Join(newLines, "\n")
+	if strings.HasSuffix(content, "\n") && len(newLines) > 0 {
+		out += "\n"
+	}
+	return out, nil
 }

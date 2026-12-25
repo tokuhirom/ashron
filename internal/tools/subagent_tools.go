@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -78,7 +79,7 @@ func SendSubagentInput(_ *config.ToolsConfig, toolCallID string, argsJSON string
 	return result
 }
 
-func WaitSubagent(_ *config.ToolsConfig, toolCallID string, argsJSON string) api.ToolResult {
+func WaitSubagent(ctx context.Context, _ *config.ToolsConfig, toolCallID string, argsJSON string) api.ToolResult {
 	result := api.ToolResult{ToolCallID: toolCallID}
 	mgr := getSubagentManager()
 	if mgr == nil {
@@ -94,7 +95,10 @@ func WaitSubagent(_ *config.ToolsConfig, toolCallID string, argsJSON string) api
 		return result
 	}
 	timeout := time.Duration(args.TimeoutSeconds) * time.Second
-	snap, timedOut, err := mgr.Wait(args.ID, timeout)
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	snap, timedOut, err := mgr.WaitContext(ctx, args.ID, timeout)
 	if err != nil {
 		result.Error = err
 		result.Output = fmt.Sprintf("Error: %v", err)

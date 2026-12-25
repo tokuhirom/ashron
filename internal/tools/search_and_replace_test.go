@@ -15,7 +15,7 @@ func TestSearchAndReplaceSuccess(t *testing.T) {
 		t.Fatalf("seed file: %v", err)
 	}
 
-	args, _ := json.Marshal(SearchAndReplaceArgs{Path: path, Search: "hello", Replace: "world"})
+	args, _ := json.Marshal(SearchAndReplaceArgs{Path: path, Search: "hello", Replace: "world", ReplaceAll: true})
 	res := SearchAndReplace(nil, "tc1", string(args))
 	if res.Error != nil {
 		t.Fatalf("SearchAndReplace error: %v\noutput=%s", res.Error, res.Output)

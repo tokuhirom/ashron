@@ -4,12 +4,16 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+
+	"github.com/tokuhirom/ashron/internal/tools"
 )
 
 type shellCmdMsg struct {
+	run     int
 	command string
 	output  string
 	err     error
@@ -28,15 +32,14 @@ func (m *SimpleModel) runShellCommand(command string) tea.Cmd {
 		Render("$ " + command)
 	m.AddDisplayContent(cmdLabel)
 
-	return func() tea.Msg {
-		cmd := exec.Command("sh", "-c", command)
+	ctx, run := m.beginRun("Running: " + command)
+	execute := func() tea.Msg {
+		cmd := exec.CommandContext(ctx, "sh", "-c", command)
+		cmd.WaitDelay = time.Second
 		out, err := cmd.CombinedOutput()
-		return shellCmdMsg{
-			command: command,
-			output:  string(out),
-			err:     err,
-		}
+		return shellCmdMsg{run: run, command: command, output: string(out), err: err}
 	}
+	return tea.Batch(execute, loadingTick(run))
 }
 
 // handleShellCmdMsg renders the result of a shell command to the display and
@@ -46,7 +49,7 @@ func (m *SimpleModel) handleShellCmdMsg(msg shellCmdMsg) {
 	if msg.output != "" {
 		lines := strings.Split(strings.TrimRight(msg.output, "\n"), "\n")
 		for _, line := range lines {
-			m.AddDisplayContent(line)
+			m.AddDisplayContent(sanitizeForDisplay(line))
 		}
 	}
 	if msg.err != nil {
@@ -64,7 +67,7 @@ func (m *SimpleModel) handleShellCmdMsg(msg shellCmdMsg) {
 	sb.WriteString(msg.command)
 	sb.WriteString("\n")
 	if msg.output != "" {
-		sb.WriteString(msg.output)
+		sb.WriteString(tools.CompactToolResultForHistory("execute_command", msg.output))
 	}
 	if msg.err != nil {
 		fmt.Fprintf(&sb, "exit error: %v\n", msg.err)

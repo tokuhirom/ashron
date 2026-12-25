@@ -1,7 +1,9 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -9,15 +11,23 @@ import (
 	"github.com/tokuhirom/ashron/internal/config"
 )
 
+// ToolSource provides tools that are not built in, i.e. those of MCP servers.
+type ToolSource interface {
+	Tools(ctx context.Context) []api.Tool
+	Has(name string) bool
+	Call(ctx context.Context, name string, args json.RawMessage) (string, error)
+}
+
 // Executor handles tool execution
 type Executor struct {
 	config         *config.ToolsConfig
 	toolInfoByName map[string]ToolInfo
 	ResultStore    *ResultStore
+	external       ToolSource
 }
 
-// NewExecutor creates a new tool executor
-func NewExecutor(cfg *config.ToolsConfig, store *ResultStore) *Executor {
+// NewExecutor creates a new tool executor. external may be nil.
+func NewExecutor(cfg *config.ToolsConfig, store *ResultStore, external ToolSource) *Executor {
 	toolInfoByName := make(map[string]ToolInfo)
 	for _, tool := range GetAllTools() {
 		toolInfoByName[tool.Name] = tool
@@ -27,38 +37,56 @@ func NewExecutor(cfg *config.ToolsConfig, store *ResultStore) *Executor {
 		config:         cfg,
 		toolInfoByName: toolInfoByName,
 		ResultStore:    store,
+		external:       external,
 	}
 }
 
-// Execute runs a tool call and returns the result
-func (e *Executor) Execute(toolCall api.ToolCall) api.ToolResult {
-	result := api.ToolResult{
-		ToolCallID: toolCall.ID,
+// Tools returns the definitions of every available tool. It may wait for MCP
+// servers that are still starting.
+func (e *Executor) Tools(ctx context.Context) []api.Tool {
+	defs := GetBuiltinTools()
+	if e.external != nil {
+		defs = append(defs, e.external.Tools(ctx)...)
 	}
+	return defs
+}
 
-	slog.Info("Executing tool",
-		slog.String("tool", toolCall.Function.Name),
-		slog.String("id", toolCall.ID))
+// Execute runs a tool call, stores its full output for get_tool_result, and
+// returns the result. Cancelling ctx stops long-running tools.
+func (e *Executor) Execute(ctx context.Context, toolCall api.ToolCall) api.ToolResult {
+	name, args := toolCall.Function.Name, toolCall.Function.Arguments
+	slog.Info("Executing tool", slog.String("tool", name), slog.String("id", toolCall.ID))
 
-	// get_tool_result is handled here directly because it needs access to ResultStore.
-	if toolCall.Function.Name == "get_tool_result" {
+	if err := ctx.Err(); err != nil {
+		return errorResult(toolCall.ID, err)
+	}
+	if !json.Valid([]byte(args)) {
+		return errorResult(toolCall.ID, errors.New("the arguments are not valid JSON. If they were cut off by the output limit, split the work into several smaller calls"))
+	}
+	if name == "get_tool_result" {
 		return e.executeGetToolResult(toolCall)
 	}
 
-	// Execute based on function name
-	if tool, ok := e.toolInfoByName[toolCall.Function.Name]; ok {
-		slog.Debug("Found tool info",
-			slog.String("tool", tool.Name),
-			slog.Any("args", toolCall.Function.Arguments))
-		result = tool.callback(e.config, toolCall.ID, toolCall.Function.Arguments)
+	var result api.ToolResult
+	if tool, ok := e.toolInfoByName[name]; ok {
+		if tool.ctxCallback != nil {
+			result = tool.ctxCallback(ctx, e.config, toolCall.ID, args)
+		} else {
+			result = tool.callback(e.config, toolCall.ID, args)
+		}
+	} else if e.external != nil && e.external.Has(name) {
+		out, err := e.external.Call(ctx, name, json.RawMessage(args))
+		result = api.ToolResult{ToolCallID: toolCall.ID, Output: out, Error: err}
+		if err != nil {
+			result.Output = "Error: " + err.Error()
+		}
 	} else {
-		slog.Warn("Tool not found in tool info list",
-			slog.String("tool", toolCall.Function.Name),
-			slog.Any("args", toolCall.Function.Arguments))
-		result.Error = fmt.Errorf("unknown tool: %s", toolCall.Function.Name)
-		result.Output = fmt.Sprintf("Error: Unknown tool '%s'", toolCall.Function.Name)
+		return errorResult(toolCall.ID, fmt.Errorf("unknown tool %q", name))
 	}
 
+	if e.ResultStore != nil {
+		e.ResultStore.Store(toolCall.ID, result.Output)
+	}
 	return result
 }
 
@@ -67,29 +95,12 @@ func (e *Executor) executeGetToolResult(toolCall api.ToolCall) api.ToolResult {
 		ID string `json:"id"`
 	}
 	if err := json.Unmarshal([]byte(toolCall.Function.Arguments), &args); err != nil || args.ID == "" {
-		return api.ToolResult{
-			ToolCallID: toolCall.ID,
-			Output:     "Error: missing or invalid 'id' argument",
-			Error:      fmt.Errorf("invalid arguments"),
+		return errorResult(toolCall.ID, errors.New("missing or invalid 'id' argument"))
+	}
+	if e.ResultStore != nil {
+		if content, ok := e.ResultStore.Get(args.ID); ok {
+			return api.ToolResult{ToolCallID: toolCall.ID, Output: content}
 		}
 	}
-	if e.ResultStore == nil {
-		return api.ToolResult{
-			ToolCallID: toolCall.ID,
-			Output:     "Error: result store not available",
-			Error:      fmt.Errorf("result store not available"),
-		}
-	}
-	content, ok := e.ResultStore.Get(args.ID)
-	if !ok {
-		return api.ToolResult{
-			ToolCallID: toolCall.ID,
-			Output:     fmt.Sprintf("No result stored for id %q", args.ID),
-			Error:      fmt.Errorf("result not found"),
-		}
-	}
-	return api.ToolResult{
-		ToolCallID: toolCall.ID,
-		Output:     content,
-	}
+	return errorResult(toolCall.ID, fmt.Errorf("no result stored for id %q; run the original tool again", args.ID))
 }

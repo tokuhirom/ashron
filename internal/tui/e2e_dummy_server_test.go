@@ -307,14 +307,14 @@ func newE2EModel(t *testing.T, baseURL string) *SimpleModel {
 			},
 		},
 		Tools: config.ToolsConfig{
-			AutoApproveTools: []string{"read_file", "list_directory", "list_tools"},
+			AutoApproveTools: []string{"read_file", "list_directory"},
 			MaxOutputSize:    1024 * 1024,
 			CommandTimeout:   time.Second,
 			SandboxMode:      "auto",
 		},
 		DefaultContext: config.ContextConfig{
 			MaxMessages:     50,
-			MaxTokens:       4096,
+			MaxTokens:       32768,
 			CompactionRatio: 0.9,
 			AutoCompact:     true,
 		},
@@ -324,9 +324,10 @@ func newE2EModel(t *testing.T, baseURL string) *SimpleModel {
 	if err != nil {
 		t.Fatalf("NewSimpleModel: %v", err)
 	}
+	t.Cleanup(m.Close)
 	// Existing E2E scenarios use temp files outside repo cwd; keep them focused on
 	// tool round-trip behavior rather than workspace permission checks.
-	m.workspaceRoot = "/"
+	m.policy.SetWorkspace("/")
 	return m
 }
 
