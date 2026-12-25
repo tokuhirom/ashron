@@ -192,6 +192,9 @@ func (c *Client) post(ctx context.Context, path string, body []byte) (*http.Resp
 }
 
 func (c *Client) buildRequest(messages []Message, tools []Tool) (path string, payload any) {
+	if c.modelCfg.TextOnly {
+		messages = withoutImages(messages)
+	}
 	messages = NormalizeMessages(messages)
 	if c.usesResponsesAPI() {
 		return "/responses", c.buildResponsesRequest(messages, tools)
@@ -199,6 +202,7 @@ func (c *Client) buildRequest(messages []Message, tools []Tool) (path string, pa
 
 	for i := range messages {
 		messages[i].ResponseItems = nil
+		messages[i].parts = true
 	}
 	req := &ChatCompletionRequest{
 		Model:            c.modelCfg.Model,

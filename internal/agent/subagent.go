@@ -46,6 +46,7 @@ func (a *Agent) runSubagent(ctx context.Context, task subagent.Task) ([]api.Mess
 	sub := *a
 	sub.Subagents = nil
 	sub.Scratchpad = nil
+	sub.CanAsk = false
 	sub.MaxTurns = subagentMaxTurns
 	sub.ToolFilter = func(name string) bool {
 		return !subagentExcluded[name] && (task.Agent.Edit || !IsEditTool(name)) && task.Agent.AllowsTool(name)

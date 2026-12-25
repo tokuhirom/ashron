@@ -50,7 +50,14 @@ type AgentInfo struct {
 }
 
 type AgentCapabilities struct {
-	LoadSession bool `json:"loadSession,omitempty"`
+	LoadSession        bool               `json:"loadSession,omitempty"`
+	PromptCapabilities PromptCapabilities `json:"promptCapabilities"`
+}
+
+// PromptCapabilities lists what a prompt can contain besides text and links.
+type PromptCapabilities struct {
+	Image           bool `json:"image"`
+	EmbeddedContext bool `json:"embeddedContext"`
 }
 
 type InitializeResult struct {
@@ -95,6 +102,9 @@ type SessionPromptParams struct {
 type ContentBlock struct {
 	Type string `json:"type"`
 	Text string `json:"text,omitempty"`
+	// type "image"
+	Data     string `json:"data,omitempty"` // base64
+	MIMEType string `json:"mimeType,omitempty"`
 	// type "resource_link"
 	Name string `json:"name,omitempty"`
 	URI  string `json:"uri,omitempty"`

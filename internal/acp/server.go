@@ -3,6 +3,7 @@ package acp
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"github.com/tokuhirom/ashron/internal/api"
 	"github.com/tokuhirom/ashron/internal/config"
 	"github.com/tokuhirom/ashron/internal/mcp"
+	"github.com/tokuhirom/ashron/internal/media"
 	"github.com/tokuhirom/ashron/internal/skills"
 	"github.com/tokuhirom/ashron/internal/tools"
 )
@@ -202,7 +204,7 @@ func (s *Server) handleInitialize(req Request) {
 			Title:   "Ashron",
 			Version: s.version,
 		},
-		AgentCapabilities: AgentCapabilities{},
+		AgentCapabilities: AgentCapabilities{PromptCapabilities: PromptCapabilities{Image: true, EmbeddedContext: true}},
 		AuthMethods:       []string{},
 	}
 	s.sendResult(req.ID, result)
@@ -276,9 +278,17 @@ func (s *Server) handleSessionPrompt(req Request) {
 		sess.messages = []api.Message{api.NewSystemMessage(agent.SystemPrompt(&s.cfg.Tools, skills.Discover()))}
 	}
 
+	prompt := api.NewUserMessage(promptText(params.Prompt))
+	images, err := promptImages(params.Prompt)
+	if err != nil {
+		s.sendError(req.ID, -32602, err.Error())
+		return
+	}
+	prompt.Images = images
+
 	truncated := false
 	announced := map[string]bool{}
-	messages, err := sess.agent.Run(ctx, append(sess.messages, api.NewUserMessage(promptText(params.Prompt))), agent.Events{
+	messages, err := sess.agent.Run(ctx, append(sess.messages, prompt), agent.Events{
 		Text: func(text string) { s.sendText(sess.id, text) },
 		// Text that was already sent cannot be taken back.
 		TextReset:  func() { s.sendText(sess.id, "\n\n") },
@@ -387,6 +397,26 @@ func promptText(blocks []ContentBlock) string {
 	return strings.Join(parts, "\n")
 }
 
+// promptImages returns the images of a prompt.
+func promptImages(blocks []ContentBlock) ([]api.Image, error) {
+	var images []api.Image
+	for _, b := range blocks {
+		if b.Type != "image" {
+			continue
+		}
+		data, err := base64.StdEncoding.DecodeString(b.Data)
+		if err != nil {
+			return nil, fmt.Errorf("invalid image: %w", err)
+		}
+		img, err := media.FromBytes(fmt.Sprintf("%d", len(images)+1), data)
+		if err != nil {
+			return nil, err
+		}
+		images = append(images, img)
+	}
+	return images, nil
+}
+
 func (s *Server) sendText(sessionID, text string) {
 	s.sendUpdate(sessionID, MessageChunk{SessionUpdate: "agent_message_chunk", Content: ContentBlock{Type: "text", Text: text}})
 }
@@ -425,6 +455,7 @@ func describeToolCall(tc api.ToolCall, update, status string) ToolCallUpdate {
 		Command string `json:"command"`
 		Pattern string `json:"pattern"`
 		URL     string `json:"url"`
+		Query   string `json:"query"`
 	}
 	_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
 	switch name := tc.Function.Name; name {
@@ -436,6 +467,9 @@ func describeToolCall(tc api.ToolCall, update, status string) ToolCallUpdate {
 	case "execute_command":
 		out.Kind = "execute"
 		out.Title = args.Command
+	case "web_search":
+		out.Kind = "search"
+		out.Title += " " + args.Query
 	case "fetch_url":
 		out.Kind = "fetch"
 		out.Title += " " + args.URL

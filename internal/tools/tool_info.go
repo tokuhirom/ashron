@@ -38,7 +38,7 @@ func GetAllTools() []ToolInfo {
 		},
 		{
 			Name:        "read_file",
-			Description: "Read a text file. Every line is prefixed with its line number and a tab, which are not part of the file. Returns up to 2000 lines; use offset and limit for the rest of a large file.",
+			Description: "Read a text file, or look at an image (PNG, JPEG, GIF, WebP). Every line is prefixed with its line number and a tab, which are not part of the file. Returns up to 2000 lines; use offset and limit for the rest of a large file.",
 			Parameters: api.FunctionParameters{
 				Type: "object",
 				Properties: map[string]api.FunctionProperty{
@@ -440,6 +440,35 @@ func GetAllTools() []ToolInfo {
 				Required: []string{"url"},
 			},
 			ctxCallback: FetchURL,
+		},
+		{
+			Name:        "web_search",
+			Description: "Search the web and return titles, URLs and excerpts. Use it for information that is recent or that the project does not contain, then read promising pages with fetch_url.",
+			Parameters: api.FunctionParameters{
+				Type: "object",
+				Properties: map[string]api.FunctionProperty{
+					"query": {Type: "string", Description: "What to search for"},
+				},
+				Required: []string{"query"},
+			},
+			ctxCallback: WebSearch,
+		},
+		{
+			Name:        AskUserTool,
+			Description: "Ask the user a question and wait for the answer. Use it only when the answer changes what you do and you cannot find it out yourself. Do not use it to ask for permission. The user can always answer in their own words.",
+			Parameters: api.FunctionParameters{
+				Type: "object",
+				Properties: map[string]api.FunctionProperty{
+					"question": {Type: "string", Description: "One specific question"},
+					"options": {
+						Type:        "array",
+						Description: "Up to 9 short answers to choose from, the recommended one first (optional)",
+						Items:       &api.FunctionProperty{Type: "string"},
+					},
+				},
+				Required: []string{"question"},
+			},
+			callback: nil, // answered by the front end
 		},
 		{
 			Name:        "memory_write",

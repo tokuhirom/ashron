@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/tokuhirom/ashron/internal/project"
 )
 
 type Command struct {
@@ -58,12 +60,17 @@ func Discover() []Command {
 	return out
 }
 
+// discoverRoots returns the directories with commands. The first one that defines
+// a name wins, so the project comes before the user.
 func discoverRoots() []string {
 	var roots []string
+	for _, dir := range project.Dirs() {
+		roots = append(roots, filepath.Join(dir, ".ashron", "commands"))
+	}
 	if dir, err := os.UserConfigDir(); err == nil && dir != "" {
 		roots = append(roots, filepath.Join(dir, "ashron", "commands"))
 	}
-	roots = append(roots, filepath.Join(xdgConfigDir(), "ashron", "commands"))
+	roots = append(roots, filepath.Join(project.ConfigDir(), "commands"))
 
 	seen := make(map[string]struct{})
 	var existing []string
@@ -166,28 +173,58 @@ func truncate(s string, maxLen int) string {
 	return s[:maxLen-3] + "..."
 }
 
+var placeholderRE = regexp.MustCompile(`\$(ARGUMENTS|[1-9])`)
+
 // Expand renders template with positional arguments.
-// Supported placeholders: $ARGUMENTS, $1..$9.
+// Supported placeholders: $ARGUMENTS, $1..$9. Arguments that no placeholder asks
+// for are added at the end.
 func Expand(template string, args []string) string {
-	out := strings.ReplaceAll(template, "$ARGUMENTS", strings.Join(args, " "))
-	for i := 9; i >= 1; i-- {
-		key := fmt.Sprintf("$%d", i)
-		val := ""
-		if len(args) >= i {
-			val = args[i-1]
-		}
-		out = strings.ReplaceAll(out, key, val)
-	}
-	return out
+	return Render(template, args, nil)
 }
 
-func xdgConfigDir() string {
-	if dir := os.Getenv("XDG_CONFIG_HOME"); dir != "" {
-		return dir
+var shellBlockRE = regexp.MustCompile("!`([^`\n]+)`")
+
+// Render expands a template like Expand and also replaces every !`command` in it
+// with what run returns. A command in the arguments is not run. Without run,
+// commands stay as they are.
+func Render(template string, args []string, run func(command string) string) string {
+	all := strings.Join(args, " ")
+	fill := func(text string) string {
+		// In one pass, so that placeholders in the arguments are left alone.
+		return placeholderRE.ReplaceAllStringFunc(text, func(ref string) string {
+			if ref == "$ARGUMENTS" {
+				return all
+			}
+			if i := int(ref[1] - '1'); i < len(args) {
+				return args[i]
+			}
+			return ""
+		})
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		home = os.Getenv("HOME")
+
+	var out strings.Builder
+	rest := template
+	for run != nil {
+		loc := shellBlockRE.FindStringSubmatchIndex(rest)
+		if loc == nil {
+			break
+		}
+		out.WriteString(fill(rest[:loc[0]]))
+		out.WriteString(run(fill(rest[loc[2]:loc[3]])))
+		rest = rest[loc[1]:]
 	}
-	return filepath.Join(home, ".config")
+	out.WriteString(fill(rest))
+	if all != "" && !placeholderRE.MatchString(template) {
+		out.WriteString("\n\n" + all)
+	}
+	return out.String()
+}
+
+// ShellCommands returns the commands that Render would run.
+func ShellCommands(template string) []string {
+	var out []string
+	for _, m := range shellBlockRE.FindAllStringSubmatch(template, -1) {
+		out = append(out, m[1])
+	}
+	return out
 }

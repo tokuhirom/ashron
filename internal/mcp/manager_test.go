@@ -67,11 +67,11 @@ func TestStdioServer(t *testing.T) {
 		t.Fatalf("schema = %s", schema)
 	}
 
-	out, err := m.Call(t.Context(), "mcp__local__echo", json.RawMessage(`{"message":"hi"}`))
+	out, _, err := m.Call(t.Context(), "mcp__local__echo", json.RawMessage(`{"message":"hi"}`))
 	if err != nil || out != "echo: hi" {
 		t.Fatalf("out %q, err %v", out, err)
 	}
-	if _, err := m.Call(t.Context(), "mcp__local__echo", json.RawMessage(`{"message":"fail"}`)); err == nil || !strings.Contains(err.Error(), "it failed") {
+	if _, _, err := m.Call(t.Context(), "mcp__local__echo", json.RawMessage(`{"message":"fail"}`)); err == nil || !strings.Contains(err.Error(), "it failed") {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -79,13 +79,13 @@ func TestStdioServer(t *testing.T) {
 func TestReconnectsAfterCrash(t *testing.T) {
 	m := newTestManager(t, map[string]config.MCPServerConfig{"local": stdioConfig()})
 	m.Tools(t.Context())
-	if _, err := m.Call(t.Context(), "mcp__local__echo", json.RawMessage(`{"message":"crash"}`)); err == nil {
+	if _, _, err := m.Call(t.Context(), "mcp__local__echo", json.RawMessage(`{"message":"crash"}`)); err == nil {
 		t.Fatal("expected an error from the crashing call")
 	}
 	for deadline := time.Now().Add(5 * time.Second); m.Status()[0].State == "connected" && time.Now().Before(deadline); {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if out, err := m.Call(t.Context(), "mcp__local__echo", json.RawMessage(`{"message":"back"}`)); err != nil || out != "echo: back" {
+	if out, _, err := m.Call(t.Context(), "mcp__local__echo", json.RawMessage(`{"message":"back"}`)); err != nil || out != "echo: back" {
 		t.Fatalf("out %q, err %v", out, err)
 	}
 }
@@ -95,7 +95,7 @@ func TestCallTimeout(t *testing.T) {
 	cfg.CallTimeout = 100 * time.Millisecond
 	m := newTestManager(t, map[string]config.MCPServerConfig{"local": cfg})
 	m.Tools(t.Context())
-	if _, err := m.Call(t.Context(), "mcp__local__echo", json.RawMessage(`{"message":"slow"}`)); err == nil || !strings.Contains(err.Error(), "no answer within") {
+	if _, _, err := m.Call(t.Context(), "mcp__local__echo", json.RawMessage(`{"message":"slow"}`)); err == nil || !strings.Contains(err.Error(), "no answer within") {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -118,7 +118,7 @@ func TestHTTPServerWithHeaders(t *testing.T) {
 	if defs := m.Tools(t.Context()); len(defs) != 1 {
 		t.Fatalf("tools = %+v, status = %+v", defs, m.Status())
 	}
-	if out, err := m.Call(t.Context(), "mcp__ok__echo", json.RawMessage(`{"message":"hi"}`)); err != nil || out != "echo: hi" {
+	if out, _, err := m.Call(t.Context(), "mcp__ok__echo", json.RawMessage(`{"message":"hi"}`)); err != nil || out != "echo: hi" {
 		t.Fatalf("out %q, err %v", out, err)
 	}
 	if st := m.Status(); st[0].Name != "bad" || st[0].State != "failed" || st[0].Error == "" {

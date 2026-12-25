@@ -166,14 +166,14 @@ func (m *Manager) Status() []Status {
 }
 
 // Call runs a tool, reconnecting first if the server went away in the meantime.
-func (m *Manager) Call(ctx context.Context, name string, args json.RawMessage) (string, error) {
+func (m *Manager) Call(ctx context.Context, name string, args json.RawMessage) (string, []api.Image, error) {
 	s, remote := m.lookup(name)
 	if s == nil {
-		return "", fmt.Errorf("unknown MCP tool %q", name)
+		return "", nil, fmt.Errorf("unknown MCP tool %q", name)
 	}
 	session, err := s.connect(ctx)
 	if err != nil {
-		return "", fmt.Errorf("MCP server %s: %w", s.name, err)
+		return "", nil, fmt.Errorf("MCP server %s: %w", s.name, err)
 	}
 
 	if s.cfg.CallTimeout > 0 {
@@ -189,16 +189,16 @@ func (m *Manager) Call(ctx context.Context, name string, args json.RawMessage) (
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			err = fmt.Errorf("no answer within %v", s.cfg.CallTimeout)
 		}
-		return "", fmt.Errorf("MCP server %s: %w", s.name, err)
+		return "", nil, fmt.Errorf("MCP server %s: %w", s.name, err)
 	}
-	out := renderResult(res)
+	out, images := renderResult(res)
 	if res.IsError {
 		if out == "" {
 			out = "the tool reported an error without details"
 		}
-		return "", errors.New(out)
+		return "", nil, errors.New(out)
 	}
-	return out, nil
+	return out, images, nil
 }
 
 // connect returns the live session, establishing one if necessary.

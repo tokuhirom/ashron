@@ -100,7 +100,11 @@ func (m *sessionPickerModel) View() tea.View {
 			s.Provider,
 			s.Model,
 		)
-		lines = append(lines, m.renderLine(i+1, s.ID, meta))
+		title := s.ID
+		if s.Title != "" {
+			title += "  " + sanitizeForDisplay(s.Title)
+		}
+		lines = append(lines, m.renderLine(i+1, title, meta))
 	}
 
 	content := strings.Join(lines, "\n")

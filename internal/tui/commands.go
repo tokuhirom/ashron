@@ -45,6 +45,27 @@ func NewCommandRegistry() *CommandRegistry {
 					return m.StartNewSession()
 				},
 			},
+			"/undo": {
+				Name:        "/undo",
+				Description: "Take back the last prompt and the file changes that followed it",
+				Body: func(cr *CommandRegistry, m *SimpleModel, args []string) tea.Cmd {
+					return m.Undo()
+				},
+			},
+			"/redo": {
+				Name:        "/redo",
+				Description: "Take back the last /undo",
+				Body: func(cr *CommandRegistry, m *SimpleModel, args []string) tea.Cmd {
+					return m.Redo()
+				},
+			},
+			"/editor": {
+				Name:        "/editor",
+				Description: "Write the prompt in $VISUAL or $EDITOR (also Ctrl+G)",
+				Body: func(cr *CommandRegistry, m *SimpleModel, args []string) tea.Cmd {
+					return m.openEditor(strings.Join(args, " "))
+				},
+			},
 			"/compact": {
 				Name:        "/compact",
 				Description: "Compact conversation context using LLM summarization",
@@ -213,10 +234,14 @@ Keyboard Shortcuts:
   Ctrl+J     - Insert new line
   Shift+Tab  - Cycle Default / Accept edits / Plan mode
   PgUp/PgDn  - Scroll
-  Enter      - Send message
+  Enter      - Send message. While Ashron is working: deliver it with the next step
+  Ctrl+G     - Edit the message in $VISUAL or $EDITOR
   Ctrl+C     - Cancel current operation or exit
   Ctrl+L     - Clear screen
   y/s/n/d    - Approve once / for this session / reject / show details (when asked)
+
+Files:
+  @<path>    - Mention a file. Images are attached
 
 Shell:
   !<command> - Run a shell command directly (e.g. !ls, !git status)`)

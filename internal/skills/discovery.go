@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/tokuhirom/ashron/internal/project"
 )
 
 type Skill struct {
@@ -32,17 +34,15 @@ func Discover() []Skill {
 			if d.Name() != "SKILL.md" {
 				return nil
 			}
-			dir := filepath.Dir(path)
-			if _, ok := seen[dir]; ok {
-				return nil
-			}
-
 			skill, err := parseSkill(path)
 			if err != nil {
 				// Skip invalid skills silently; users can still inspect files directly.
 				return nil
 			}
-			seen[dir] = struct{}{}
+			if _, ok := seen[skill.Name]; ok {
+				return nil
+			}
+			seen[skill.Name] = struct{}{}
 			out = append(out, skill)
 			return nil
 		})
@@ -57,13 +57,23 @@ func Discover() []Skill {
 	return out
 }
 
+// discoverRoots returns the directories with skills. The first one that defines a
+// name wins, so the project comes before the user.
 func discoverRoots() []string {
 	var roots []string
+	for _, dir := range project.Dirs() {
+		for _, name := range []string{".ashron", ".agents", ".claude"} {
+			roots = append(roots, filepath.Join(dir, name, "skills"))
+		}
+	}
 	if dir, err := os.UserConfigDir(); err == nil && dir != "" {
 		roots = append(roots, filepath.Join(dir, "ashron", "skills"))
 	}
 	// Fallback path if UserConfigDir fails in restricted environments.
-	roots = append(roots, filepath.Join(xdgConfigDir(), "ashron", "skills"))
+	roots = append(roots, filepath.Join(project.ConfigDir(), "skills"))
+	if home, err := os.UserHomeDir(); err == nil {
+		roots = append(roots, filepath.Join(home, ".agents", "skills"), filepath.Join(home, ".claude", "skills"))
+	}
 
 	seen := make(map[string]struct{})
 	var existing []string
@@ -72,8 +82,8 @@ func discoverRoots() []string {
 			continue
 		}
 		abs := root
-		if p, err := filepath.Abs(root); err == nil {
-			abs = p
+		if p, err := filepath.EvalSymlinks(root); err == nil {
+			abs = p // WalkDir does not follow links
 		}
 		if _, ok := seen[abs]; ok {
 			continue
@@ -179,16 +189,4 @@ func MetadataPrompt(skills []Skill) string {
 		fmt.Fprintf(&sb, "- %s: %s\n", sk.Name, sk.Description)
 	}
 	return strings.TrimSpace(sb.String())
-}
-
-// xdgConfigDir returns $XDG_CONFIG_HOME if set, else $HOME/.config per XDG spec.
-func xdgConfigDir() string {
-	if dir := os.Getenv("XDG_CONFIG_HOME"); dir != "" {
-		return dir
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		home = os.Getenv("HOME")
-	}
-	return filepath.Join(home, ".config")
 }

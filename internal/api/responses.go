@@ -38,7 +38,13 @@ type responsesTool struct {
 
 type responsesMessage struct {
 	Role    string `json:"role"`
-	Content string `json:"content"`
+	Content any    `json:"content"` // a string, or []responsesPart
+}
+
+type responsesPart struct {
+	Type     string `json:"type"` // "input_text" or "input_image"
+	Text     string `json:"text,omitempty"`
+	ImageURL string `json:"image_url,omitempty"`
 }
 
 type responsesFunctionCall struct {
@@ -107,7 +113,18 @@ func (c *Client) buildResponsesRequest(messages []Message, tools []Tool) *respon
 				})
 			}
 		default:
-			req.Input = append(req.Input, responsesMessage{Role: m.Role, Content: m.Content})
+			if len(m.Images) == 0 {
+				req.Input = append(req.Input, responsesMessage{Role: m.Role, Content: m.Content})
+				continue
+			}
+			var parts []responsesPart
+			if m.Content != "" {
+				parts = append(parts, responsesPart{Type: "input_text", Text: m.Content})
+			}
+			for _, img := range m.Images {
+				parts = append(parts, responsesPart{Type: "input_image", ImageURL: img.dataURL()})
+			}
+			req.Input = append(req.Input, responsesMessage{Role: m.Role, Content: parts})
 		}
 	}
 	return req

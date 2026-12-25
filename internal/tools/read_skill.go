@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/tokuhirom/ashron/internal/api"
@@ -77,7 +78,7 @@ func ReadSkill(config *config.ToolsConfig, toolCallID string, argsJson string) a
 		return result
 	}
 
-	result.Output = string(content)
+	result.Output = fmt.Sprintf("[Paths in this skill are relative to %s]\n\n%s", filepath.Dir(skillPath), content)
 	if limited.N == 0 {
 		result.Output += fmt.Sprintf("\n\n[Skill file truncated at %d bytes]", config.MaxOutputSize)
 	}

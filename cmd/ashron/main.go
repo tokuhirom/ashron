@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/alecthomas/kong"
@@ -22,6 +23,7 @@ import (
 	"github.com/tokuhirom/ashron/internal/config"
 	"github.com/tokuhirom/ashron/internal/logger"
 	"github.com/tokuhirom/ashron/internal/mcp"
+	"github.com/tokuhirom/ashron/internal/media"
 	"github.com/tokuhirom/ashron/internal/session"
 	"github.com/tokuhirom/ashron/internal/skills"
 	"github.com/tokuhirom/ashron/internal/tools"
@@ -35,18 +37,21 @@ var (
 )
 
 var cli struct {
-	APIKey  string `help:"API key for the active provider (overrides config)" name:"api-key"`
-	Model   string `help:"Model to use (overrides config)"`
-	BaseURL string `help:"API base URL (overrides config)" name:"base-url"`
-	Log     string `help:"Path to log file for debugging"`
-	Debug   bool   `help:"Enable debug logging to $XDG_DATA_HOME/ashron/logs"`
-	Yolo    bool   `help:"Disable sandbox and require no tool approvals (dangerous)"`
-	Resume  string `help:"Resume a previous session by ID" name:"resume"`
-	Pick    bool   `help:"Show interactive session picker to resume a previous session" name:"pick"`
+	APIKey   string `help:"API key for the active provider (overrides config)" name:"api-key"`
+	Model    string `help:"Model to use (overrides config)"`
+	BaseURL  string `help:"API base URL (overrides config)" name:"base-url"`
+	Log      string `help:"Path to log file for debugging"`
+	Debug    bool   `help:"Enable debug logging to $XDG_DATA_HOME/ashron/logs"`
+	Yolo     bool   `help:"Disable sandbox and require no tool approvals (dangerous)"`
+	Resume   string `help:"Resume a previous session by ID" name:"resume"`
+	Continue bool   `help:"Continue the last session of the current directory" name:"continue" short:"c"`
+	Pick     bool   `help:"Show interactive session picker to resume a previous session" name:"pick"`
 
-	Print    string `help:"Run one prompt without the TUI and print the answer. Use - to read the prompt from stdin" short:"p" placeholder:"PROMPT"`
-	AutoEdit bool   `help:"With --print: allow file edits inside the working directory" name:"auto-edit"`
-	MaxTurns int    `help:"With --print: maximum number of model requests" name:"max-turns" default:"100"`
+	Print    string   `help:"Run one prompt without the TUI and print the answer. Use - to read the prompt from stdin" short:"p" placeholder:"PROMPT"`
+	File     []string `help:"With --print: attach an image or a text file. Can be repeated" short:"f" name:"file" type:"existingfile" sep:"none"`
+	JSON     bool     `help:"With --print: write one JSON object per line for every message, tool call and the result" name:"json"`
+	AutoEdit bool     `help:"With --print: allow file edits inside the working directory" name:"auto-edit"`
+	MaxTurns int      `help:"With --print: maximum number of model requests" name:"max-turns" default:"100"`
 
 	Acp bool `help:"Run as an ACP (Agent Client Protocol) server over stdin/stdout" name:"acp"`
 
@@ -143,6 +148,14 @@ func main() {
 		if loadErr != nil {
 			log.Fatalf("Failed to load session: %v", loadErr)
 		}
+	} else if cli.Continue {
+		cwd, err := os.Getwd()
+		if err != nil {
+			log.Fatalf("Failed to determine the working directory: %v", err)
+		}
+		if sess, err = session.Latest(cwd); err != nil {
+			log.Fatalf("Failed to continue: %v", err)
+		}
 	} else if cli.Pick {
 		summaries, listErr := session.ListSummaries(30)
 		if listErr != nil {
@@ -200,6 +213,37 @@ func loadConfig() (*config.Config, error) {
 	return config.Load()
 }
 
+const maxAttachedText = 200_000 // bytes
+
+// printMessage builds the message for --print and --file.
+func printMessage(prompt string, files []string) (api.Message, error) {
+	images, err := media.Attachments(prompt)
+	if err != nil {
+		return api.Message{}, err
+	}
+	for _, file := range files {
+		if !media.IsImageFile(file) {
+			text, err := os.ReadFile(file)
+			if err != nil {
+				return api.Message{}, err
+			}
+			if len(text) > maxAttachedText || !utf8.Valid(text) {
+				return api.Message{}, fmt.Errorf("cannot attach %s: only images and text files up to %d KB are supported", file, maxAttachedText/1000)
+			}
+			prompt += fmt.Sprintf("\n\n<file path=%q>\n%s\n</file>", file, text)
+			continue
+		}
+		img, err := media.Load(file)
+		if err != nil {
+			return api.Message{}, err
+		}
+		images = append(images, img)
+	}
+	msg := api.NewUserMessage(prompt)
+	msg.Images = images
+	return msg, nil
+}
+
 // runPrint handles --print.
 func runPrint(cfg *config.Config, sess *session.Session) error {
 	prompt := cli.Print
@@ -212,6 +256,10 @@ func runPrint(cfg *config.Config, sess *session.Session) error {
 	}
 	if strings.TrimSpace(prompt) == "" {
 		return errors.New("the prompt is empty")
+	}
+	message, err := printMessage(prompt, cli.File)
+	if err != nil {
+		return err
 	}
 
 	provName, provCfg, err := cfg.ActiveProvider()
@@ -254,11 +302,19 @@ func runPrint(cfg *config.Config, sess *session.Session) error {
 	var messages []api.Message
 	if sess != nil {
 		messages = sess.Messages
+		// File changes are not recorded here, so /undo could not take them back.
+		sess.Turns = nil
 	} else {
 		sess = session.New(provName, modelName)
 		messages = []api.Message{api.NewSystemMessage(agent.SystemPrompt(&cfg.Tools, skills.Discover()))}
 	}
-	messages, runErr := ag.RunHeadless(ctx, append(messages, api.NewUserMessage(prompt)), os.Stdout, os.Stderr)
+	messages = append(messages, message)
+	var runErr error
+	if cli.JSON {
+		messages, runErr = ag.RunHeadlessJSON(ctx, messages, sess.ID, os.Stdout)
+	} else {
+		messages, runErr = ag.RunHeadless(ctx, messages, os.Stdout, os.Stderr)
+	}
 
 	for _, st := range servers.Status() {
 		if st.State == "failed" {

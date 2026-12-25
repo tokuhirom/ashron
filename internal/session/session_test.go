@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/tokuhirom/ashron/internal/api"
 )
 
 func TestListSummariesSortedByCreatedAtDesc(t *testing.T) {
@@ -119,5 +121,32 @@ func TestNewAvoidsSessionIDCollision(t *testing.T) {
 
 	if first.ID == second.ID {
 		t.Fatalf("expected unique session IDs, got %q", first.ID)
+	}
+}
+
+func TestLatest(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	save := func(id, dir, prompt string, age time.Duration) {
+		s := &Session{ID: id, WorkingDir: dir, CreatedAt: time.Now()}
+		if prompt != "" {
+			s.Messages = []api.Message{api.NewUserMessage(prompt)}
+		}
+		if err := s.Save(); err != nil {
+			t.Fatal(err)
+		}
+		when := time.Now().Add(-age)
+		if err := os.Chtimes(filepath.Join(DataDir(), id+".json"), when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("old", "/a", "one", time.Hour)
+	save("newer", "/a", "two", time.Minute)
+	save("empty", "/a", "", 0)
+	save("other", "/b", "three", 0)
+	if s, err := Latest("/a"); err != nil || s.ID != "newer" {
+		t.Errorf("got %+v, %v", s, err)
+	}
+	if _, err := Latest("/c"); err == nil {
+		t.Error("there is no session in /c")
 	}
 }

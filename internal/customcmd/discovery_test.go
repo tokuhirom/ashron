@@ -42,3 +42,20 @@ func TestExpand(t *testing.T) {
 		t.Fatalf("Expand() = %q, want %q", got, want)
 	}
 }
+
+func TestRenderRunsOnlyCommandsOfTheTemplate(t *testing.T) {
+	run := func(command string) string { return "<" + command + ">" }
+	for _, tc := range []struct {
+		template string
+		args     []string
+		want     string
+	}{
+		{"log: !`git log -$1`", []string{"5"}, "log: <git log -5>"},
+		{"say $1", []string{"!`evil` $2", "x"}, "say !`evil` $2"},
+		{"explain !`ls`", []string{"!`evil`"}, "explain <ls>\n\n!`evil`"},
+	} {
+		if got := Render(tc.template, tc.args, run); got != tc.want {
+			t.Errorf("Render(%q) = %q, want %q", tc.template, got, tc.want)
+		}
+	}
+}
