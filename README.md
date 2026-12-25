@@ -10,7 +10,10 @@ Ashron is a TUI-based AI coding assistant for developers. It provides an interac
 - **Startup Build Info** - Shows version/commit/build date in the startup header
 - **Streaming Chat** - Real-time streaming responses for natural conversation flow
 - **Coding Agent** - Searches, reads and edits files and runs commands until the task is done; every edit is shown as a diff
-- **Headless Mode** - `ashron -p "..."` runs one prompt without the TUI, for scripts and CI
+- **Undo and Redo** - `/undo` takes back the last prompt together with the file changes that followed it
+- **Images** - Attach screenshots with `@shot.png`; the model can also look at image files itself
+- **Web Search** - With Exa, Tavily, Brave or your own SearXNG
+- **Headless Mode** - `ashron -p "..."` runs one prompt without the TUI, for scripts and CI, optionally with JSON output
 - **Custom Slash Commands** - Add your own `/name` commands from local markdown templates
 - **Long Paste Compaction** - Large pasted user input is automatically compacted in TUI display with omission markers
 - **Context Management** - Smart context compaction with `/compact` command
@@ -87,6 +90,7 @@ providers:
         model: gpt-6.2-sol
         # reasoning_effort: high
         # max_output_tokens: 32000
+        # images: false       # for models that do not accept images
         context:
           max_tokens: 200000  # context window to use
   # Example: local llama.cpp / vLLM server with sampling parameters
@@ -116,9 +120,16 @@ tools:
     - mcp__github__get_*      # MCP tools; * matches anything
   auto_approve_commands:
     - /^git (status|diff|log|show)( .*)?$/
+  # Never run these, not even with --yolo
+  # deny_tools: [fetch_url, "mcp__github__delete_*"]
+  # deny_commands: [git push, "/^rm .*-rf/"]
   max_output_size: 50000
   command_timeout: 10m
   sandbox_mode: auto # auto|off
+  # snapshots: false  # don't record file changes for /undo
+  # formatters: true  # see "Formatters"
+  # web_search:       # see "Web Search"
+  #   provider: exa
 
 # Default Context Management
 default_context:
@@ -135,6 +146,8 @@ debug: false
 
 Each part of a command such as `git add . && make` has to match `auto_approve_commands` on its own. Commands with substitutions (`$(...)`) or redirections always ask.
 
+`deny_commands` takes the beginning of a command (`git push` also covers `git push origin main`) or a `/regular expression/`, and is checked against each part of a compound command. It keeps the model from doing something by mistake. It is no security boundary, because a shell command can be written in many ways.
+
 > **Upgrading:** config files created by older versions contain `max_messages: 50`, `compaction_ratio: 0.5` and the retired model `gpt-4-turbo-preview`. Ashron does not change your file, so please update these values by hand.
 
 ## Commands
@@ -144,6 +157,8 @@ Each part of a command such as `git add . && make` has to match `auto_approve_co
 - `/help` - Show available commands
 - `/clear` - Clear screen
 - `/new` - Start a new chat session
+- `/undo`, `/redo` - Take back the last prompt and the file changes that followed it, or bring them back
+- `/editor` - Write the message in `$VISUAL` or `$EDITOR`
 - `/compact` - Manually compact conversation context
 - `/config` - Display current configuration
 - `/status` - Show runtime status (model, approvals, sandbox, cwd)
@@ -151,7 +166,7 @@ Each part of a command such as `git add . && make` has to match `auto_approve_co
 - `/tools` - Show tools and approval policy
 - `/mcp [reconnect]` - Show the MCP servers and their tools, or connect to them again
 - `/agents` - List the kinds of subagents and those of this session
-- `/skills` - List locally available skills (`$XDG_CONFIG_HOME/ashron/skills`, `~/.config/ashron/skills`)
+- `/skills` - List locally available skills (see [Skills](#skills))
 - `/commands` - List discovered custom slash commands
 - `/model [name]` - Show available models or switch to a different model
 - `/commit` - Generate and commit a git commit message
@@ -160,7 +175,8 @@ Each part of a command such as `git add . && make` has to match `auto_approve_co
 
 ### Keyboard Shortcuts
 
-- `Enter` - Send message
+- `Enter` - Send message. While Ashron is working, the message is delivered with the next step
+- `Ctrl+G` - Edit the message in `$VISUAL` or `$EDITOR`
 - `Shift+Tab` - Toggle collaboration mode (`Default` / `Accept edits` / `Plan`)
 - `Ctrl+J` - Insert new line in input
 - `Esc` - Stop the current request or command / reject pending tool calls / close command completion
@@ -171,6 +187,22 @@ Each part of a command such as `git add . && make` has to match `auto_approve_co
 - `Tab` / `Up` / `Down` - Navigate command completion
 
 In `Plan` mode, assistant responses are automatically saved under `~/.local/share/ashron/plans/` (or `$XDG_DATA_HOME/ashron/plans`).
+
+### Undo and Redo
+
+`/undo` removes your last prompt and everything after it from the conversation, restores the files that the agent changed, and puts the prompt back into the input field. Repeat it to go back further. `/redo` works until you send the next prompt.
+
+- Files can only be restored in a Git repository. Ashron keeps their contents in a separate object database in `$XDG_DATA_HOME/ashron/snapshots` for 14 days, and never touches your index, branches or commits.
+- Covered are the files below the working directory that the edit tools, commands and MCP tools changed. Not covered are files ignored by Git, files over 10 MiB, changes by background commands, and anything else a command did, such as a commit or a request to a server.
+- Files that the agent did not change are left alone. Your own later edits to a file that it did change are undone as well, and `/redo` brings them back.
+
+### Images
+
+Mention an image as `@path/to/shot.png` (PNG, JPEG, GIF or WebP) to attach it. The model can look at images in the project with `read_file`, and it sees images that MCP tools return. Large images are scaled down to 2000 pixels. Set `images: false` for a model that only reads text.
+
+### Project Instructions
+
+Ashron reads `AGENTS.md` from the root of the repository down to the working directory, and your own `$XDG_CONFIG_HOME/ashron/AGENTS.md` for all projects. In a directory without `AGENTS.md`, it uses `CLAUDE.md`.
 
 On startup (when sessions exist), Ashron shows an interactive session picker so you can resume without `--resume <id>`.
 
@@ -192,7 +224,12 @@ On startup (when sessions exist), Ashron shows an interactive session picker so 
 
 - **command_output**, **stop_command** - Read and stop commands that `execute_command` started in the background, such as a development server
 
+### Web
+- **fetch_url** - Fetch a page as text
+- **web_search** - Search the web (see [Web Search](#web-search))
+
 ### Planning
+- **ask_user** - Ask you a question, with answers to choose from (TUI only)
 - **update_todos** - Keep a todo list of the task, shown in the TUI and as the plan in ACP editors
 
 ### Subagent
@@ -232,8 +269,11 @@ You are a strict reviewer. Report only real bugs, with path:line.
 
 Ashron can discover local skills from:
 
-- `$XDG_CONFIG_HOME/ashron/skills`
-- `~/.config/ashron/skills`
+- `.ashron/skills`, `.agents/skills` and `.claude/skills` in the project
+- `$XDG_CONFIG_HOME/ashron/skills` (default: `~/.config/ashron/skills`)
+- `~/.agents/skills` and `~/.claude/skills`
+
+If several define the same name, the first one is used.
 
 Each skill must be placed in its own directory and include `SKILL.md` with YAML frontmatter:
 
@@ -252,8 +292,8 @@ At startup, discovered skill `name`/`description` metadata is injected into the 
 
 Ashron discovers custom slash commands from:
 
-- `$XDG_CONFIG_HOME/ashron/commands`
-- `~/.config/ashron/commands`
+- `.ashron/commands` in the project
+- `$XDG_CONFIG_HOME/ashron/commands` (default: `~/.config/ashron/commands`)
 
 Each `*.md` file becomes a slash command using the filename:
 
@@ -272,10 +312,42 @@ Template variables:
 
 - `$ARGUMENTS` - all arguments joined by spaces
 - `$1` ... `$9` - positional arguments
+- `` !`command` `` - output of a shell command, e.g. `` !`git diff --staged` ``. It runs in the sandbox, without asking
+
+Without any of the argument variables, the arguments are added at the end.
 
 Arguments support shell-like quoting in slash commands, e.g.:
 
 - `/review "src/foo bar.go" security`
+
+## Web Search
+
+The `web_search` tool is available when a search service is configured:
+
+```yaml
+tools:
+  web_search:
+    provider: exa            # exa, tavily, brave, searxng or off
+    api_key: ${EXA_API_KEY}  # default: EXA_API_KEY, TAVILY_API_KEY or BRAVE_API_KEY
+    # base_url: http://localhost:8888  # required for searxng, which needs the json format enabled
+```
+
+Without this section, the first of those environment variables that is set selects the provider. Searches ask for approval, unless `auto_approve_tools` lists `web_search`.
+
+## Formatters
+
+`formatters: true` formats every file after the agent has edited it, with the first of these that is installed and fits: gofmt, biome, prettier, ruff, rustfmt, clang-format, shfmt, terraform, zig, dart. biome, ruff, clang-format and shfmt also need their configuration file (for shfmt `.editorconfig`) in the working directory.
+
+```yaml
+tools:
+  formatters:               # a map also enables the built-in ones
+    prettier: {disabled: true}
+    markdown:
+      command: [deno, fmt, $FILE]
+      extensions: [.md]
+```
+
+Formatters run in the sandbox and only on files below the working directory.
 
 ## Sandboxing
 
@@ -418,9 +490,14 @@ mcp_servers:
 ashron -p "Explain what this repository does"
 ashron -p "Fix the failing test" --auto-edit
 git diff | ashron -p -
+ashron -p "What is wrong with this layout?" --file shot.png
+ashron -c -p "Now do the same for the tests"
+ashron -p "List the TODO comments" --json
 ```
 
 The answer goes to stdout and the progress to stderr. Nobody can approve anything in this mode, so only these run: what the config approves automatically and, with `--auto-edit`, edits inside the working directory. The session can be continued with `--resume <id>`, in the TUI or with another `-p`.
+
+`--json` writes one JSON object per line to stdout. Their `type` is `message`, `tool_start`, `tool_end` or `notice`, and the last one is `result` or `error`, with the `session` ID and the token `usage`.
 
 ## Command Line Options
 
@@ -435,8 +512,11 @@ Options:
   --debug            Enable debug logging to $XDG_DATA_HOME/ashron/logs
   --yolo             Disable sandbox and require no tool approvals (dangerous)
   --resume string    Resume a previous session by ID
+  -c, --continue     Continue the last session of the current directory
   --pick             Show interactive session picker to resume a previous session
   -p, --print PROMPT Run one prompt without the TUI (- reads it from stdin)
+  -f, --file FILE    With --print: attach an image or a text file (repeatable)
+  --json             With --print: write one JSON object per line
   --auto-edit        With --print: allow file edits inside the working directory
   --max-turns int    With --print: maximum number of model requests (default 100)
   --acp              Run as an ACP server over stdin/stdout (for IDE integration)
@@ -498,6 +578,8 @@ ashron/
 │   ├── config/         # Configuration management
 │   ├── context/        # Context management & compaction
 │   ├── customcmd/      # Custom slash command discovery and template expansion
+│   ├── media/          # Images for the model
+│   ├── snapshot/       # File snapshots for /undo
 │   ├── subagent/       # Subagent definitions and lifecycle
 │   ├── tools/          # Tool execution system
 │   └── tui/            # Terminal UI components
@@ -531,7 +613,7 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 - [x] ACP (Agent Client Protocol) support for JetBrains/Zed
 - [x] MCP support
 - [ ] Theme customization
-- [ ] Image/file upload support
+- [x] Image/file upload support
 
 ## Support
 
