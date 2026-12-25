@@ -4,6 +4,15 @@ on:
   push:
     tags:
       - 'v*'
+  # Called by tagpr.yml with the tag it created.
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+    secrets:
+      TAP_GITHUB_TOKEN:
+        required: false
 
 permissions:
   contents: write
@@ -15,6 +24,7 @@ jobs:
     steps:
     - uses: actions/checkout@v6
       with:
+        ref: ${{ inputs.tag || github.ref }}
         fetch-depth: 0
     
     - name: Set up Go
@@ -29,5 +39,6 @@ jobs:
         version: ~> v2
         args: release --clean
       env:
+        GORELEASER_CURRENT_TAG: ${{ inputs.tag || github.ref_name }}
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         TAP_GITHUB_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
