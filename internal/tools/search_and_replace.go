@@ -53,6 +53,12 @@ func SearchAndReplace(_ *config.ToolsConfig, toolCallID string, argsJSON string)
 	if err != nil {
 		return errorResult(toolCallID, err)
 	}
+	return writeEdited(toolCallID, path, newContent, occurrences)
+}
+
+// writeEdited replaces the contents of an existing file, after a backup.
+func writeEdited(toolCallID, path, newContent string, occurrences int) api.ToolResult {
+	result := api.ToolResult{ToolCallID: toolCallID}
 	change, err := AnalyzeWriteFileChange(path, newContent)
 	if err != nil {
 		result.Error = err

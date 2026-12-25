@@ -13,14 +13,13 @@ import (
 	"github.com/tokuhirom/ashron/internal/api"
 	"github.com/tokuhirom/ashron/internal/config"
 	contextmgr "github.com/tokuhirom/ashron/internal/context"
+	"github.com/tokuhirom/ashron/internal/subagent"
 	"github.com/tokuhirom/ashron/internal/tools"
 )
 
 const (
 	// maxStreamAttempts bounds how often a reply that broke off is requested again.
 	maxStreamAttempts = 3
-
-	subagentMaxTurns = 50
 )
 
 // Agent bundles what is needed to run a conversation.
@@ -31,6 +30,10 @@ type Agent struct {
 	Exec       *tools.Executor
 	Policy     *Policy
 	Scratchpad *tools.Scratchpad
+
+	// Subagents are the subagents of this conversation; nil if there are none.
+	Subagents   *subagent.Manager
+	subagentCfg SubagentConfig
 
 	// MaxTurns ends Run after this many model requests. 0 means no limit.
 	MaxTurns int
@@ -54,6 +57,9 @@ func New(client *api.Client, ctxCfg *config.ContextConfig, exec *tools.Executor,
 func (a *Agent) WithModel(client *api.Client, ctxCfg *config.ContextConfig) *Agent {
 	b := *a
 	b.Client, b.Context, b.MaxTokens = client, contextmgr.NewManager(ctxCfg), ctxCfg.MaxTokens
+	if b.Subagents != nil {
+		b.Subagents.SetRunner(b.runSubagent)
+	}
 	return &b
 }
 
@@ -239,7 +245,12 @@ func (a *Agent) Run(ctx context.Context, messages []api.Message, ev Events) ([]a
 			ev.Completion(completion)
 		}
 		if len(completion.Message.ToolCalls) == 0 {
-			return messages, nil
+			reminder, ok := a.SubagentReminder()
+			if !ok {
+				return messages, nil
+			}
+			messages = append(messages, reminder)
+			continue
 		}
 
 		for _, tc := range completion.Message.ToolCalls {
@@ -284,32 +295,4 @@ func (a *Agent) approveAndRun(ctx context.Context, tc api.ToolCall, ev Events) (
 	}
 	result, msg := a.RunTool(ctx, tc)
 	return result, msg, nil
-}
-
-// subagentExcluded lists tools that subagents do not get, in addition to edits.
-var subagentExcluded = map[string]bool{
-	"spawn_subagent": true, "send_subagent_input": true, "wait_subagent": true,
-	"list_subagents": true, "get_subagent_log": true, "close_subagent": true,
-	"memory_write": true, "scratchpad_write": true, "scratchpad_read": true,
-}
-
-// SubagentRunner returns the function that runs subagents with this agent's
-// model and policy. Calls that would need approval are rejected.
-func (a *Agent) SubagentRunner(cfg *config.ToolsConfig) func(context.Context, []api.Message, func(string)) ([]api.Message, error) {
-	sub := *a
-	sub.Scratchpad = nil
-	sub.MaxTurns = subagentMaxTurns
-	sub.ToolFilter = func(name string) bool { return !editTools[name] && !subagentExcluded[name] }
-
-	return func(ctx context.Context, messages []api.Message, onText func(string)) ([]api.Message, error) {
-		if len(messages) == 0 || messages[0].Role != "system" {
-			messages = append([]api.Message{api.NewSystemMessage(subagentSystemPrompt(cfg))}, messages...)
-		}
-		return sub.Run(ctx, messages, Events{
-			Text: onText,
-			ToolStart: func(tc api.ToolCall) {
-				onText(fmt.Sprintf("\n[%s %s]\n", tc.Function.Name, tc.Function.Arguments))
-			},
-		})
-	}
 }

@@ -16,6 +16,9 @@ import (
 	"github.com/tokuhirom/ashron/internal/config"
 )
 
+// maxHTMLSize limits the markup that is read to extract the text of a page.
+const maxHTMLSize = 5 << 20
+
 type FetchURLArgs struct {
 	URL     string `json:"url"`
 	Raw     bool   `json:"raw"`
@@ -63,7 +66,14 @@ func FetchURL(ctx context.Context, cfg *config.ToolsConfig, toolCallID string, a
 		}
 	}()
 
-	limited := &io.LimitedReader{R: resp.Body, N: int64(cfg.MaxOutputSize)}
+	contentType := resp.Header.Get("Content-Type")
+	extract := strings.Contains(contentType, "text/html") && !args.Raw
+	limit := cfg.MaxOutputSize
+	if extract {
+		// Most of a page is markup, so apply the output limit to its text.
+		limit = max(limit, maxHTMLSize)
+	}
+	limited := &io.LimitedReader{R: resp.Body, N: int64(limit)}
 	body, err := io.ReadAll(limited)
 	if err != nil {
 		result.Error = err
@@ -71,17 +81,15 @@ func FetchURL(ctx context.Context, cfg *config.ToolsConfig, toolCallID string, a
 		return result
 	}
 
-	contentType := resp.Header.Get("Content-Type")
-	isHTML := strings.Contains(contentType, "text/html")
-
-	var output string
-	if isHTML && !args.Raw {
-		output = extractText(string(body))
-	} else {
-		output = string(body)
+	output := string(body)
+	if extract {
+		output = extractText(output)
 	}
-
-	if limited.N == 0 {
+	truncated := limited.N == 0
+	if len(output) > cfg.MaxOutputSize {
+		output, truncated = strings.ToValidUTF8(output[:cfg.MaxOutputSize], ""), true
+	}
+	if truncated {
 		output += fmt.Sprintf("\n\n[Content truncated at %d bytes]", cfg.MaxOutputSize)
 	}
 

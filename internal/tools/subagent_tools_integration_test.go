@@ -13,6 +13,7 @@ import (
 
 	"github.com/tokuhirom/ashron/internal/api"
 	"github.com/tokuhirom/ashron/internal/config"
+	"github.com/tokuhirom/ashron/internal/subagent"
 )
 
 // setupSubagentTestServer creates a dummy streaming server and configures
@@ -77,17 +78,18 @@ func setupSubagentTestServer(t *testing.T, replyFn func(call int, req api.ChatCo
 	ctxCfg := &config.ContextConfig{MaxMessages: 50, MaxTokens: 4096, CompactionRatio: 0.9, AutoCompact: true}
 	client := api.NewClient(provider, model, ctxCfg)
 
-	ConfigureSubagentRuntime(func(ctx context.Context, msgs []api.Message, onText func(string)) ([]api.Message, error) {
+	ConfigureSubagents(subagent.NewManager(func(ctx context.Context, task subagent.Task) ([]api.Message, error) {
+		msgs := task.Messages
 		stream, err := client.StreamChatCompletionWithTools(ctx, msgs, nil)
 		if err != nil {
 			return msgs, err
 		}
-		c, err := api.Collect(stream, onText)
+		c, err := api.Collect(stream, task.OnText)
 		if err != nil {
 			return msgs, err
 		}
 		return append(msgs, c.Message), nil
-	})
+	}))
 	t.Cleanup(func() {
 		subagentMu.Lock()
 		subagentManager = nil

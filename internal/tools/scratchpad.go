@@ -47,6 +47,13 @@ func (s *Scratchpad) Delete(key string) {
 	delete(s.entries, key)
 }
 
+// Clear removes everything.
+func (s *Scratchpad) Clear() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	clear(s.entries)
+}
+
 // maxSnapshotBytes is the maximum size of the scratchpad snapshot injected
 // into context after compaction. Entries are included in sorted key order
 // until the limit is reached; remaining entries are listed as truncated.

@@ -100,6 +100,11 @@ type SimpleModel struct {
 	// Live subagent summaries for display, updated by a periodic tick
 	subagentSummary []tools.SubagentSummary
 
+	// subagentRequests delivers tool calls of subagents that need approval.
+	// They are queued in subagentApprovals until the user has decided.
+	subagentRequests  chan subagentApprovalMsg
+	subagentApprovals []subagentApprovalMsg
+
 	// Live output lines of the currently running execute_command call
 	cmdOutputLines []string
 
@@ -146,7 +151,6 @@ func NewSimpleModel(cfg *config.Config, sess *session.Session) (*SimpleModel, er
 		policy,
 		scratchpad,
 	)
-	tools.ConfigureSubagentRuntime(ag.SubagentRunner(&cfg.Tools))
 	tools.ConfigureScratchpad(scratchpad)
 
 	// Create UI components
@@ -195,6 +199,7 @@ func NewSimpleModel(cfg *config.Config, sess *session.Session) (*SimpleModel, er
 		mcp:                     mcpManager,
 		resultStore:             resultStore,
 		live:                    &liveState{},
+		subagentRequests:        make(chan subagentApprovalMsg),
 		textarea:                ta,
 		spinner:                 sp,
 		viewport:                vp,
@@ -209,6 +214,9 @@ func NewSimpleModel(cfg *config.Config, sess *session.Session) (*SimpleModel, er
 		sess:                    sess,
 		isResume:                isResume,
 	}
+
+	ag.EnableSubagents(agent.SubagentConfig{Config: cfg, Approve: m.approveForSubagent})
+	tools.ConfigureSubagents(ag.Subagents)
 
 	if isResume {
 		m.restoreSessionDisplay()
@@ -300,7 +308,6 @@ func (m *SimpleModel) switchModel(modelName string) error {
 		m.activeContext = m.config.DefaultContext
 	}
 	m.agent = m.agent.WithModel(api.NewClient(provCfg, modelCfg, &m.activeContext), &m.activeContext)
-	tools.ConfigureSubagentRuntime(m.agent.SubagentRunner(&m.config.Tools))
 	// Encrypted reasoning can only be read by the model that produced it.
 	m.messages = slices.Clone(m.messages)
 	for i := range m.messages {
@@ -339,6 +346,7 @@ func (m *SimpleModel) Init() tea.Cmd {
 		textarea.Blink,
 		m.spinner.Tick,
 		subagentTick(),
+		m.nextSubagentRequest(),
 	)
 }
 
@@ -367,6 +375,9 @@ func refreshSystemPrompt(stored []api.Message, prompt api.Message) []api.Message
 // StartNewSession saves current progress and switches to a brand new session.
 func (m *SimpleModel) StartNewSession() tea.Cmd {
 	m.saveSession()
+	tools.CancelAllRunningSubagents()
+	tools.StopBackgroundCommands()
+	m.agent.Scratchpad.Clear()
 
 	newSess := session.New(m.currentProviderName, m.currentModelName)
 	m.sess = newSess
@@ -425,6 +436,9 @@ func (m *SimpleModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		// Ctrl+key shortcuts
 		if msg.Mod.Contains(tea.ModCtrl) {
+			if m.handleSubagentApprovalKey(msg.Code) {
+				return m, nil
+			}
 			switch msg.Code {
 			case 'p':
 				m.viewport.ScrollUp(1)
@@ -577,7 +591,12 @@ func (m *SimpleModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.cmdOutputLines = nil
 		return m, nil
 
+	case subagentApprovalMsg:
+		m.addSubagentApproval(msg)
+		return m, tea.Batch(m.nextSubagentRequest(), notify("Ashron needs your approval", summarizeToolForApproval(msg.call)))
+
 	case subagentTickMsg:
+		m.dropStaleSubagentApprovals()
 		m.subagentSummary = tools.GetSubagentsSummary()
 		return m, subagentTick()
 
@@ -838,6 +857,8 @@ func (m *SimpleModel) renderCompletion() string {
 func (m *SimpleModel) renderFooter() string {
 	var b strings.Builder
 
+	b.WriteString(m.renderSubagents())
+
 	// Status line above the textarea
 	if m.loading {
 		text, operation := m.live.snapshot()
@@ -850,18 +871,6 @@ func (m *SimpleModel) renderFooter() string {
 			elapsed = fmt.Sprintf(" [%5.1fs]", time.Since(m.operationStartedAt).Seconds())
 		}
 		b.WriteString(m.spinner.View() + " " + operation + elapsed + " (Esc: cancel request, Ctrl+C: cancel all)\n")
-		for _, ag := range m.subagentSummary {
-			label := lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#888888")).
-				Render(fmt.Sprintf("  🤖 %s: ", ag.ID))
-			lastLine := ag.LastLine
-			if lastLine == "" {
-				lastLine = "(starting...)"
-			}
-			maxLen := m.width - lipgloss.Width(label) - 2
-			lastLine = clipRunes(sanitizeForDisplay(lastLine), maxLen)
-			b.WriteString(label + lipgloss.NewStyle().Foreground(lipgloss.Color("#666666")).Render(lastLine) + "\n")
-		}
 		for _, line := range m.cmdOutputLines {
 			maxLen := m.width - 4
 			line = clipRunes(sanitizeForDisplay(line), maxLen)
@@ -1024,7 +1033,7 @@ func summarizeToolForApproval(tc api.ToolCall) string {
 		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err == nil && strings.TrimSpace(args.Command) != "" {
 			oneLiner = "execute_command: " + truncateForApproval(args.Command)
 		}
-	case "read_file", "write_file", "list_directory", "search_and_replace", "replace_range", "find_files", "grep_files":
+	case "read_file", "write_file", "list_directory", "search_and_replace", "multi_edit", "replace_range", "find_files", "grep_files":
 		var args struct {
 			Path string `json:"path"`
 		}
@@ -1072,9 +1081,7 @@ func approvalWhy(tc api.ToolCall) string {
 		return "Runs a shell command."
 	case "write_file":
 		return "Writes file contents (diff above); existing files are backed up."
-	case "search_and_replace":
-		return "Edits a file (diff above) and creates a backup first."
-	case "replace_range":
+	case "search_and_replace", "multi_edit", "replace_range":
 		return "Edits a file (diff above) and creates a backup first."
 	case "read_file":
 		return "Reads file contents."
@@ -1117,7 +1124,7 @@ func approvalDanger(tc api.ToolCall) (bool, string) {
 				return true, "Writes to system-managed path: " + root
 			}
 		}
-	case "search_and_replace", "replace_range":
+	case "search_and_replace", "multi_edit", "replace_range":
 		var args struct {
 			Path string `json:"path"`
 		}
@@ -1657,14 +1664,8 @@ func (m *SimpleModel) askForApproval() {
 
 // allowPendingForSession remembers the approval of the pending calls.
 func (m *SimpleModel) allowPendingForSession() {
-	style := lipgloss.NewStyle().Foreground(lipgloss.Color("#04B575"))
 	for _, tc := range m.pendingApprovalCalls() {
-		if grant := m.policy.AllowForSession(tc); grant != "" {
-			m.AddDisplayContent(style.Render("✓ Allowed for this session: " + sanitizeForDisplay(grant)))
-		} else if agent.IsEditTool(tc.Function.Name) && m.policy.Mode() == agent.ModeDefault {
-			m.policy.SetMode(agent.ModeAutoEdit)
-			m.AddDisplayContent(style.Render("✓ Edits in the workspace are now accepted (Shift+Tab to change)"))
-		}
+		m.allowForSession(tc)
 	}
 }
 
@@ -1741,8 +1742,9 @@ func (m *SimpleModel) AddDisplayContent(content ...string) {
 	m.viewport.GotoBottom()
 }
 
-// Close stops MCP servers and subagents.
+// Close stops MCP servers, subagents and background commands.
 func (m *SimpleModel) Close() {
 	tools.CancelAllRunningSubagents()
+	tools.StopBackgroundCommands()
 	m.mcp.Close()
 }

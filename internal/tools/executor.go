@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 
 	"github.com/tokuhirom/ashron/internal/api"
 	"github.com/tokuhirom/ashron/internal/config"
@@ -17,6 +18,18 @@ type ToolSource interface {
 	Has(name string) bool
 	Call(ctx context.Context, name string, args json.RawMessage) (string, error)
 }
+
+var fileEditTools = map[string]bool{
+	"write_file":         true,
+	"search_and_replace": true,
+	"multi_edit":         true,
+	"replace_range":      true,
+}
+
+// IsEditTool reports whether the tool modifies files directly.
+func IsEditTool(name string) bool { return fileEditTools[name] }
+
+var editMu sync.Mutex
 
 // Executor handles tool execution
 type Executor struct {
@@ -65,6 +78,13 @@ func (e *Executor) Execute(ctx context.Context, toolCall api.ToolCall) api.ToolR
 	}
 	if name == "get_tool_result" {
 		return e.executeGetToolResult(toolCall)
+	}
+
+	if fileEditTools[name] {
+		// Subagents may edit at the same time, and an edit is a read followed by
+		// a write.
+		editMu.Lock()
+		defer editMu.Unlock()
 	}
 
 	var result api.ToolResult
