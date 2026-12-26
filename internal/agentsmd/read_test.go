@@ -3,8 +3,17 @@ package agentsmd
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func texts(files []File) string {
+	var out []string
+	for _, f := range files {
+		out = append(out, f.Text)
+	}
+	return strings.Join(out, ",")
+}
 
 func TestReadAgentsMD(t *testing.T) {
 	root := t.TempDir()
@@ -28,11 +37,11 @@ func TestReadAgentsMD(t *testing.T) {
 	}
 
 	t.Chdir(filepath.Join(root, "repo", "a"))
-	if got := ReadAgentsMD(); got != "global\n\nrepo\n\nnested" {
+	if got := texts(ReadAll()); got != "global,repo,nested" {
 		t.Errorf("got %q", got)
 	}
 	t.Chdir(filepath.Join(root, "bare"))
-	if got := ReadProject(); got != "outside" {
+	if got := texts(ReadProject()); got != "outside" {
 		t.Errorf("got %q", got)
 	}
 }

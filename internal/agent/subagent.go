@@ -63,6 +63,7 @@ func (a *Agent) derive(def subagent.Definition) (*Agent, error) {
 	sub.Threads = nil
 	sub.Scratchpad = nil
 	sub.CanAsk = false
+	sub.NoInstructions = !def.Edit
 	sub.ToolFilter = func(name string) bool {
 		return !subagentExcluded[name] && (def.Edit || !IsEditTool(name)) && def.AllowsTool(name)
 	}

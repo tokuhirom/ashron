@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tokuhirom/ashron/internal/agentsmd"
 	"github.com/tokuhirom/ashron/internal/config"
 	"github.com/tokuhirom/ashron/internal/memory"
 	"github.com/tokuhirom/ashron/internal/skills"
@@ -99,9 +98,7 @@ func conversationPrompt(base, agentTool string, cfg *config.ToolsConfig, availab
 		skills.MetadataPrompt(availableSkills),
 		memory.SystemPromptSection(cwd),
 		agentsPrompt(agentTool),
-	}
-	if instructions := agentsmd.ReadAgentsMD(); instructions != "" {
-		sections = append(sections, "## Project instructions (AGENTS.md)\n\n"+instructions)
+		instructionsPrompt(),
 	}
 	return joinSections(sections)
 }
@@ -127,8 +124,8 @@ func threadSystemPrompt(cfg *config.ToolsConfig, def subagent.Definition, dir st
 
 func delegatePrompt(base string, cfg *config.ToolsConfig, def subagent.Definition, dir string) string {
 	sections := []string{base, def.Prompt, environmentPrompt(cfg, dir)}
-	if instructions := agentsmd.ReadAgentsMD(); instructions != "" && def.Edit {
-		sections = append(sections, "## Project instructions (AGENTS.md)\n\n"+instructions)
+	if def.Edit {
+		sections = append(sections, instructionsPrompt())
 	}
 	return joinSections(sections)
 }

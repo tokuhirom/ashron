@@ -54,6 +54,7 @@ go test ./internal/api/ -run TestIntegration -v -timeout 10m
 ## Key Architecture
 
 - `internal/agent/` — Agent loop, approval policy, system prompt. Shared by the TUI, `-p`, ACP and subagents; put agent behaviour here, not in a front end
+- `internal/agentsmd/` — Reads AGENTS.md files. `internal/agent/instructions.go` puts them into the conversation; a new tool that works on a file must be added to `touchedDir` there
 - `internal/api/` — API client (chat completions and Responses API), history normalization, streaming
 - `internal/tui/` — Bubble Tea TUI (simple_app.go, stream_simple.go). Only `Update` may touch the model; commands work on copies and report back with a message carrying the `run` they belong to
 - `internal/acp/` — ACP server

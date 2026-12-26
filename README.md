@@ -166,7 +166,7 @@ Each part of a command such as `git add . && make` has to match `auto_approve_co
 - `/editor` - Write the message in `$VISUAL` or `$EDITOR`
 - `/compact` - Manually compact conversation context
 - `/config` - Display current configuration
-- `/status` - Show runtime status (model, approvals, sandbox, cwd)
+- `/status` - Show runtime status (model, approvals, sandbox, cwd, loaded `AGENTS.md` files)
 - `/sessions [list|resume <id>|delete <id>]` - Manage persisted sessions
 - `/tools` - Show tools and approval policy
 - `/mcp [reconnect|login <server>|logout <server>]` - Show the MCP servers and their tools, connect to them again, or [log in](#mcp-login)
@@ -215,6 +215,10 @@ Mention an image as `@path/to/shot.png` (PNG, JPEG, GIF or WebP) to attach it. T
 ### Project Instructions
 
 Ashron reads `AGENTS.md` from the root of the repository down to the working directory, and your own `$XDG_CONFIG_HOME/ashron/AGENTS.md` for all projects. In a directory without `AGENTS.md`, it uses `CLAUDE.md`.
+
+Files further down, such as `frontend/AGENTS.md`, are read once the model reads or edits a file in that directory or below it, or runs a command with it as the working directory. The model gets them with its next request, so they come after the first file operation there. A path inside a shell command, such as `cat frontend/app.ts`, does not count, and neither do searches. Directories that Git ignores are left out, so instructions in dependencies have no effect.
+
+`/status` lists the files that the model has in the current conversation.
 
 ### Sessions
 

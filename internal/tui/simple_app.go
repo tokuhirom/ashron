@@ -381,7 +381,7 @@ func (m *SimpleModel) Init() tea.Cmd {
 }
 
 func (m *SimpleModel) warnIfNoAgentsMD() {
-	if m.isResume || agentsmd.ReadProject() != "" {
+	if m.isResume || len(agentsmd.ReadProject()) > 0 {
 		return
 	}
 	m.AddDisplayContent(lipgloss.NewStyle().
@@ -1526,6 +1526,18 @@ func (m *SimpleModel) RenderStatus() tea.Cmd {
 		len(m.config.Tools.AutoApproveTools),
 		len(m.config.Tools.AutoApproveCommands),
 	)
+
+	status += "\n  Instructions:"
+	general, nested := agent.LoadedInstructions(m.messages)
+	for _, path := range general {
+		status += "\n    " + sanitizeForDisplay(path)
+	}
+	for _, path := range nested {
+		status += "\n    " + sanitizeForDisplay(path) + " (loaded when working there)"
+	}
+	if len(general)+len(nested) == 0 {
+		status += " (none)"
+	}
 
 	msg := lipgloss.NewStyle().
 		Foreground(lipgloss.Color("#626262")).

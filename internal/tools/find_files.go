@@ -188,6 +188,27 @@ func searchRoot(path string) string {
 	return filepath.Clean(path)
 }
 
+// skippedDirs are the well-known dependency and VCS directories.
+var skippedDirs = map[string]bool{".git": true, ".hg": true, ".svn": true, "node_modules": true, ".venv": true, "__pycache__": true}
+
+// IsIgnored reports whether a directory below root does not belong to the
+// project itself: Git ignores it, or it is a well-known dependency or VCS
+// directory.
+func IsIgnored(ctx context.Context, root, dir string) bool {
+	rel, err := filepath.Rel(root, dir)
+	if err != nil {
+		return false
+	}
+	for _, name := range strings.Split(rel, string(filepath.Separator)) {
+		if skippedDirs[name] {
+			return true
+		}
+	}
+	// It fails if nothing is ignored, and outside a repository.
+	return exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "-C", root,
+		"check-ignore", "-q", "--", rel).Run() == nil
+}
+
 // listFiles returns the files below root, relative to it and sorted. Inside a
 // git repository .gitignore is respected; elsewhere well-known dependency and
 // VCS directories are skipped.
@@ -208,7 +229,6 @@ func listFiles(ctx context.Context, root string) ([]string, error) {
 		return files, nil
 	}
 
-	skip := map[string]bool{".git": true, ".hg": true, ".svn": true, "node_modules": true, ".venv": true, "__pycache__": true}
 	var files []string
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
@@ -218,7 +238,7 @@ func listFiles(ctx context.Context, root string) ([]string, error) {
 			return nil // unreadable entries are not worth failing the search
 		}
 		if d.IsDir() {
-			if p != root && skip[d.Name()] {
+			if p != root && skippedDirs[d.Name()] {
 				return filepath.SkipDir
 			}
 			return nil
