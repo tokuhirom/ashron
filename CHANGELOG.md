@@ -1,5 +1,10 @@
 # Changelog
 
+## [v2026.1226.2](https://github.com/tokuhirom/ashron/compare/v2026.1226.1...v2026.1226.2) - 2026-12-26
+
+- サブディレクトリの AGENTS.md を、そこのファイルを触るときに読む by @tokuhirom in https://github.com/tokuhirom/ashron/pull/203
+- fix: リンクされたskillを読み、無視したskillの理由を/skillsに出す by @tokuhirom in https://github.com/tokuhirom/ashron/pull/202
+
 ## [v2026.1226.1](https://github.com/tokuhirom/ashron/compare/v2026.1226.0...v2026.1226.1) - 2026-12-26
 
 - fix: keep following the output when the viewport shrinks by @tokuhirom in https://github.com/tokuhirom/ashron/pull/200
