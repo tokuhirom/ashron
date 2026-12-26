@@ -6,6 +6,7 @@
 - feat: log in to remote MCP servers with OAuth by @tokuhirom in https://github.com/tokuhirom/ashron/pull/195
 - feat: 並列スレッドに作業を振るオーケストレータを追加 by @tokuhirom in https://github.com/tokuhirom/ashron/pull/196
 - docs: ドキュメントを現在の機能に合わせて更新し、Ctrl+Lで画面を消すように修正 by @tokuhirom in https://github.com/tokuhirom/ashron/pull/197
+- feat: Docker Sandboxes内でashronを動かせるようにする by @tokuhirom in https://github.com/tokuhirom/ashron/pull/198
 
 ## [v2026.1225.0](https://github.com/tokuhirom/ashron/compare/v2026.309.2...v2026.1225.0) - 2026-12-25
 
