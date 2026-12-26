@@ -1,5 +1,9 @@
 # Changelog
 
+## [v2026.1226.1](https://github.com/tokuhirom/ashron/compare/v2026.1226.0...v2026.1226.1) - 2026-12-26
+
+- fix: keep following the output when the viewport shrinks by @tokuhirom in https://github.com/tokuhirom/ashron/pull/200
+
 ## [v2026.1226.0](https://github.com/tokuhirom/ashron/compare/v2026.1225.0...v2026.1226.0) - 2026-12-26
 
 - feat: add undo, images, web search and other features known from opencode by @tokuhirom in https://github.com/tokuhirom/ashron/pull/193
