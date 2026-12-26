@@ -18,7 +18,8 @@ Ashron is a TUI-based AI coding assistant for developers. It provides an interac
 - **Long Paste Compaction** - Large pasted user input is automatically compacted in TUI display with omission markers
 - **Context Management** - Smart context compaction with `/compact` command
 - **Flexible Configuration** - YAML-based configuration with environment variable support
-- **Session Management** - Startup session picker and in-app session list/resume/delete
+- **Session Management** - Continue the last session, pick one from a list, or manage them in the app
+- **Memory** - The model can keep notes for later sessions, per project or for all of them
 - **Safety First** - Tool approval system with danger hints and detail toggle
 - **AGENTS.md** - [AGENTS.md](https://agents.md) supported.
 - **ACP Support** - Run as an [Agent Client Protocol](https://agentclientprotocol.com/) server for JetBrains IDE and Zed integration
@@ -28,24 +29,25 @@ Ashron is a TUI-based AI coding assistant for developers. It provides an interac
 
 ## Installation
 
-### From Source
+### Pre-built Binaries
+
+Download the archive for Linux, macOS or Windows from [Releases](https://github.com/tokuhirom/ashron/releases/latest), unpack it and put `ashron` into your `PATH`.
+
+### Using Go
+
+Go 1.26 or higher is required.
 
 ```bash
 go install github.com/tokuhirom/ashron/cmd/ashron@latest
 ```
 
-### Using Go
+### From Source
 
 ```bash
 git clone https://github.com/tokuhirom/ashron.git
 cd ashron
 go build -o ashron ./cmd/ashron
 ```
-
-### Pre-built Binaries
-
-(TODO: not released yet)
-Download from [Releases](https://github.com/tokuhirom/ashron/releases)
 
 ## Quick Start
 
@@ -92,6 +94,7 @@ providers:
         # reasoning_effort: high
         # max_output_tokens: 32000
         # images: false       # for models that do not accept images
+        # response_format, seed and parallel_tool_calls are passed on as well
         context:
           max_tokens: 200000  # context window to use
   # Example: local llama.cpp / vLLM server with sampling parameters
@@ -185,9 +188,14 @@ Each part of a command such as `git add . && make` has to match `auto_approve_co
 - `Esc` - Stop the current request or command / reject pending tool calls / close command completion
 - `Ctrl+C` - Cancel all running operations (API, subagents and threads) or exit
 - `Ctrl+P` / `Ctrl+N`, `PgUp` / `PgDn` - Scroll
+- `Ctrl+L` - Scroll to the end
 - `y` / `s` / `n` / `d` - Approve once / approve and remember for this session / reject / toggle details for pending tool calls
 - `Ctrl+Y` / `Ctrl+S` / `Ctrl+R` - Approve once / allow for this session / reject a tool call of a subagent or thread
-- `Tab` / `Up` / `Down` - Navigate command completion
+- `Tab` / `Up` / `Down` - Navigate the completion of commands, models and `@` paths
+
+### Shell Commands
+
+Start the input with `!` to run a shell command yourself, e.g. `!git status`. It runs at once, without sandbox or approval. The model sees the command and its output with your next message.
 
 In `Plan` mode, assistant responses are automatically saved under `~/.local/share/ashron/plans/` (or `$XDG_DATA_HOME/ashron/plans`).
 
@@ -207,7 +215,18 @@ Mention an image as `@path/to/shot.png` (PNG, JPEG, GIF or WebP) to attach it. T
 
 Ashron reads `AGENTS.md` from the root of the repository down to the working directory, and your own `$XDG_CONFIG_HOME/ashron/AGENTS.md` for all projects. In a directory without `AGENTS.md`, it uses `CLAUDE.md`.
 
-On startup (when sessions exist), Ashron shows an interactive session picker so you can resume without `--resume <id>`.
+### Sessions
+
+Every conversation is saved in `$XDG_DATA_HOME/ashron/sessions`. `ashron` starts a new one. To go on with an earlier one:
+
+- `ashron --continue` - the last session of the current directory
+- `ashron --pick` - choose from a list
+- `ashron --resume <id>` - a certain session; its ID is shown when you exit
+- `/sessions` - list, resume or delete sessions in the app
+
+### Memory
+
+The model can save notes with `memory_write`, which asks for your approval. Ask for it with e.g. "remember that the tests need Docker". The notes are added to the system prompt of later sessions. They are Markdown files in `$XDG_DATA_HOME/ashron/memory`, `MEMORY.md` for all projects and one file for each working directory, which you can edit or delete.
 
 ## Available Tools
 
@@ -221,10 +240,10 @@ On startup (when sessions exist), Ashron shows an interactive session picker so 
 - **multi_edit** - Make several replacements in one file, all or none
 - **replace_range** - Replace a specific 1-based line range in a file with backup
 - **list_directory** - List files in a directory
+- **get_diagnostics** - Get the errors and warnings of a language server for a file. The server has to be installed: gopls, pyright or pylsp, typescript-language-server, rust-analyzer, clangd or solargraph
 
 ### Command Execution
 - **execute_command** - Execute shell commands with timeout, cancellation and OS sandboxing (`sandbox-exec` on macOS, `bwrap` on Linux)
-
 - **command_output**, **stop_command** - Read and stop commands that `execute_command` started in the background, such as a development server
 
 ### Web
@@ -235,6 +254,11 @@ On startup (when sessions exist), Ashron shows an interactive session picker so 
 - **ask_user** - Ask you a question, with answers to choose from (TUI only)
 - **update_todos** - Keep a todo list of the task, shown in the TUI and as the plan in ACP editors
 
+### Notes and Results
+- **memory_write**, **memory_list** - Save and show notes for later sessions (see [Memory](#memory))
+- **scratchpad_write**, **scratchpad_read** - Notes of this session that survive context compaction
+- **get_tool_result** - Get the full output of an earlier tool call that was shortened to save space
+
 ### Subagent
 
 See [Subagents](#subagents).
@@ -243,6 +267,7 @@ See [Subagents](#subagents).
 - **send_subagent_input** - Send additional input to an existing subagent
 - **wait_subagent** - Wait for one or more subagents and get their reports
 - **list_subagents** - List subagents and their status
+- **get_subagent_log** - Read the output of a subagent, also while it is running
 - **close_subagent** - Close a subagent and release resources
 
 ### Orchestrator
@@ -424,7 +449,7 @@ Behavior and configuration:
 
 ### Workspace Filesystem Boundary
 
-File tools (`read_file`, `list_directory`, `find_files`, `grep_files`, `write_file`, `search_and_replace`, `replace_range`) are allowed by default only under the current workspace directory.
+File tools (`read_file`, `list_directory`, `find_files`, `grep_files`, `write_file`, `search_and_replace`, `multi_edit`, `replace_range`, `get_diagnostics`) are allowed by default only under the current workspace directory.
 
 - Access outside workspace, also through a symbolic link, requires explicit approval.
 - Edits below `.git` always require approval.
@@ -481,10 +506,10 @@ Then restart your JetBrains IDE. Ashron will appear in the AI Chat agent list.
 
 - Communicates via JSON-RPC 2.0 over stdin/stdout
 - Connects to the MCP servers from the editor as well as those in `ashron.yaml`
+- Accepts images in prompts
 - Supports `initialize`, `session/new`, `session/prompt`, `session/cancel`
 - Streams responses via `session/update` notifications
 - Uses the same agent and approval rules as the TUI (auto-approves safe tools, asks client permission for dangerous ones via `session/request_permission`)
-- Markdown theme can be configured via `GLAMOUR_STYLE` env var (`dark` by default, set `light` for light terminals)
 
 ## MCP (Model Context Protocol) Integration
 
@@ -567,6 +592,9 @@ Options:
   --json             With --print: write one JSON object per line
   --auto-edit        With --print: allow file edits inside the working directory
   --max-turns int    With --print: maximum number of model requests (default 100)
+  --mcp-login NAME   Log in to a remote MCP server with the browser, and exit
+  --mcp-logout NAME  Forget the login to an MCP server, and exit
+  --orchestrate      Start as an orchestrator (see "Orchestrator")
   --acp              Run as an ACP server over stdin/stdout (for IDE integration)
   --version          Show version information
   --help             Show help message
@@ -575,7 +603,11 @@ Options:
 ## Environment Variables
 
 - `OPENAI_API_KEY` - Used for the provider named `openai` and for `https://api.openai.com/`, never for other providers
-- `XDG_CONFIG_HOME` - Override the base config directory (Linux)
+- `EXA_API_KEY`, `TAVILY_API_KEY`, `BRAVE_API_KEY` - Enable [Web Search](#web-search)
+- `XDG_CONFIG_HOME` - Base directory of the configuration (default: `~/.config`)
+- `XDG_DATA_HOME` - Base directory of sessions, memory, plans, logs, snapshots, worktrees and MCP logins (default: `~/.local/share`)
+- `VISUAL`, `EDITOR` - Editor for `/editor` and `Ctrl+G`
+- `GLAMOUR_STYLE` - Markdown theme of the TUI (default: `dark`, set `light` for light terminals)
 
 When debug logging is enabled (`--debug` or `debug: true`), Ashron writes both execution logs and API communication logs (request/response metadata and streaming lines) to `$XDG_DATA_HOME/ashron/logs/` (or `~/.local/share/ashron/logs/`).
 
@@ -621,14 +653,22 @@ ashron/
 ├── internal/
 │   ├── agent/          # The agent loop, approval policy and system prompt, shared by all front ends
 │   ├── acp/            # ACP server (Agent Client Protocol, JSON-RPC 2.0 over stdio)
+│   ├── agentsmd/       # Reading AGENTS.md
 │   ├── mcp/            # MCP client
 │   ├── api/            # OpenAI API client
 │   ├── config/         # Configuration management
 │   ├── context/        # Context management & compaction
 │   ├── customcmd/      # Custom slash command discovery and template expansion
+│   ├── logger/         # Debug logs
 │   ├── media/          # Images for the model
+│   ├── memory/         # Notes for later sessions
+│   ├── plan/           # Saved plans of plan mode
+│   ├── project/        # Finding the directories of a project
+│   ├── session/        # Saved sessions
+│   ├── skills/         # Skill discovery
 │   ├── snapshot/       # File snapshots for /undo
 │   ├── subagent/       # Subagent definitions and lifecycle
+│   ├── thread/         # Threads of the orchestrator and their worktrees
 │   ├── tools/          # Tool execution system
 │   └── tui/            # Terminal UI components
 └── .github/workflows/  # CI/CD configuration
@@ -659,7 +699,8 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 - [x] Multiple conversation sessions
 - [x] Conversation history persistence
 - [x] ACP (Agent Client Protocol) support for JetBrains/Zed
-- [x] MCP support
+- [x] MCP support, with OAuth login
+- [x] Orchestrator with parallel threads
 - [ ] Theme customization
 - [x] Image/file upload support
 
