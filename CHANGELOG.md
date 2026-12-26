@@ -1,5 +1,12 @@
 # Changelog
 
+## [v2026.1226.0](https://github.com/tokuhirom/ashron/compare/v2026.1225.0...v2026.1226.0) - 2026-12-26
+
+- feat: add undo, images, web search and other features known from opencode by @tokuhirom in https://github.com/tokuhirom/ashron/pull/193
+- feat: log in to remote MCP servers with OAuth by @tokuhirom in https://github.com/tokuhirom/ashron/pull/195
+- feat: 並列スレッドに作業を振るオーケストレータを追加 by @tokuhirom in https://github.com/tokuhirom/ashron/pull/196
+- docs: ドキュメントを現在の機能に合わせて更新し、Ctrl+Lで画面を消すように修正 by @tokuhirom in https://github.com/tokuhirom/ashron/pull/197
+
 ## [v2026.1225.0](https://github.com/tokuhirom/ashron/compare/v2026.309.2...v2026.1225.0) - 2026-12-25
 
 - fix(deps): update module charm.land/bubbletea/v2 to v2.0.9 by @renovate[bot] in https://github.com/tokuhirom/ashron/pull/184
