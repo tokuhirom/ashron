@@ -31,6 +31,7 @@ import (
 	"github.com/tokuhirom/ashron/internal/mcp"
 	"github.com/tokuhirom/ashron/internal/session"
 	"github.com/tokuhirom/ashron/internal/snapshot"
+	"github.com/tokuhirom/ashron/internal/thread"
 	"github.com/tokuhirom/ashron/internal/tools"
 )
 
@@ -108,7 +109,15 @@ type SimpleModel struct {
 	// Live subagent summaries for display, updated by a periodic tick
 	subagentSummary []tools.SubagentSummary
 
-	// subagentRequests delivers tool calls of subagents that need approval.
+	// threads are the threads of the orchestrator for display, updated likewise.
+	threads []thread.Snapshot
+
+	// lastKey is when the user pressed a key. typedInto is set while an approval
+	// has to ignore keys, because it appeared while the user was typing.
+	lastKey   time.Time
+	typedInto bool
+
+	// subagentRequests delivers tool calls of subagents and threads that need approval.
 	// They are queued in subagentApprovals until the user has decided.
 	subagentRequests  chan subagentApprovalMsg
 	subagentApprovals []subagentApprovalMsg
@@ -190,7 +199,7 @@ func NewSimpleModel(cfg *config.Config, sess *session.Session) (*SimpleModel, er
 	availableSkills := skills.Discover()
 	availableCustomCommands := customcmd.Discover()
 
-	messages := initialMessagesForNewSession(availableSkills, &cfg.Tools)
+	messages := []api.Message{systemPrompt(false, availableSkills, &cfg.Tools)}
 	if isResume {
 		messages = refreshSystemPrompt(sess.Messages, messages[0])
 	} else {
@@ -234,6 +243,7 @@ func NewSimpleModel(cfg *config.Config, sess *session.Session) (*SimpleModel, er
 		m.loadTurns(sess.Turns)
 		m.announcedMode = lastAnnouncedMode(m.messages)
 		m.restoreSessionDisplay()
+		m.restoreThreads()
 	}
 	m.registerCustomCommands()
 
@@ -372,10 +382,6 @@ func (m *SimpleModel) warnIfNoAgentsMD() {
 		Render("No AGENTS.md found. Use /init to generate one."))
 }
 
-func initialMessagesForNewSession(availableSkills []skills.Skill, toolsCfg *config.ToolsConfig) []api.Message {
-	return []api.Message{api.NewSystemMessage(agent.SystemPrompt(toolsCfg, availableSkills))}
-}
-
 // refreshSystemPrompt replaces the prompt stored in a session, because the date,
 // configuration and AGENTS.md may have changed since.
 func refreshSystemPrompt(stored []api.Message, prompt api.Message) []api.Message {
@@ -397,7 +403,9 @@ func (m *SimpleModel) StartNewSession() tea.Cmd {
 	m.isResume = false
 	m.scrolledToBottom = false
 
-	m.messages = initialMessagesForNewSession(m.availableSkills, &m.config.Tools)
+	orchestrator := m.orchestrating()
+	m.closeThreads()
+	m.messages = []api.Message{systemPrompt(false, m.availableSkills, &m.config.Tools)}
 	m.pendingToolCalls = nil
 	m.turns, m.undone, m.queued, m.question = nil, nil, nil, nil
 	m.policy.ResetGrants()
@@ -412,6 +420,12 @@ func (m *SimpleModel) StartNewSession() tea.Cmd {
 	m.AddDisplayContent(lipgloss.NewStyle().
 		Foreground(lipgloss.Color("#04B575")).
 		Render("Started new session: "+newSess.ID), "")
+	if orchestrator {
+		if err := m.Orchestrate(true); err != nil {
+			m.showError(err)
+		}
+		m.saveSession()
+	}
 	return nil
 }
 
@@ -443,6 +457,14 @@ func (m *SimpleModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case tea.KeyPressMsg:
+		pause := time.Since(m.lastKey)
+		m.lastKey = time.Now()
+		if m.waitingForApproval && m.typedInto && msg.Text != "" {
+			if pause < typingPause {
+				return m, nil
+			}
+			m.typedInto = false
+		}
 		if isShiftTab(msg) {
 			m.toggleCollaborationMode()
 			return m, nil
@@ -473,7 +495,10 @@ func (m *SimpleModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 							Render(fmt.Sprintf("✗ Cancelled %d running subagent(s)", cancelledSubagents))
 						m.AddDisplayContent(cancelMsg, "")
 					}
+					m.stopThreads()
 					m.statusMsg = "Cancelled all running operations"
+				} else if m.stopThreads() {
+					m.showHint("Press Ctrl+C again to exit.")
 				} else {
 					m.saveSession()
 					return m, tea.Quit
@@ -631,7 +656,11 @@ func (m *SimpleModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case subagentTickMsg:
 		m.dropStaleSubagentApprovals()
 		m.subagentSummary = tools.GetSubagentsSummary()
-		return m, subagentTick()
+		return m, tea.Batch(subagentTick(), m.handleThreadTick())
+
+	case threadResultMsg:
+		m.handleThreadResult(msg)
+		return m, nil
 
 	case mcpStatusMsg:
 		m.showMCPStatus(msg.servers)
@@ -904,6 +933,7 @@ func (m *SimpleModel) renderCompletion() string {
 func (m *SimpleModel) renderFooter() string {
 	var b strings.Builder
 
+	b.WriteString(m.renderThreads())
 	b.WriteString(m.renderSubagents())
 
 	// Status line above the textarea
@@ -974,6 +1004,9 @@ func (m *SimpleModel) renderFooter() string {
 			Foreground(lipgloss.Color("#626262")).
 			Italic(true).
 			Render("DEFAULT mode (Shift+Tab to toggle)")
+	}
+	if m.orchestrating() {
+		modeStr = lipgloss.NewStyle().Foreground(primaryColor).Bold(true).Render("ORCHESTRATOR") + " " + modeStr
 	}
 	b.WriteString(modeStr)
 
@@ -1111,6 +1144,10 @@ func summarizeToolForApproval(tc api.ToolCall) string {
 		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err == nil && strings.TrimSpace(args.URL) != "" {
 			oneLiner = "fetch_url: " + truncateForApproval(args.URL)
 		}
+	case tools.MergeThreadTool:
+		if args, err := tools.ParseThreadArgs(tc.Function.Arguments); err == nil {
+			oneLiner = tc.Function.Name + ": " + truncateForApproval(args.ID)
+		}
 	}
 
 	if oneLiner == "" {
@@ -1148,6 +1185,8 @@ func approvalWhy(tc api.ToolCall) string {
 		return "Sends the query to the configured search service."
 	case "fetch_url":
 		return "Fetches content from a remote URL."
+	case tools.MergeThreadTool:
+		return "Merges the changes of the thread (summary above) into your current branch."
 	case "read_skill":
 		return "Reads installed skill instructions."
 	default:
@@ -1523,6 +1562,7 @@ func (m *SimpleModel) RenderSessions(args []string) tea.Cmd {
 			return nil
 		}
 
+		m.closeThreads()
 		m.sess = sess // before switchModel, which records the model in it
 		if err := m.switchModel(sess.Model); err != nil {
 			m.AddDisplayContent(lipgloss.NewStyle().
@@ -1531,7 +1571,7 @@ func (m *SimpleModel) RenderSessions(args []string) tea.Cmd {
 		}
 
 		m.isResume = true
-		m.messages = refreshSystemPrompt(sess.Messages, initialMessagesForNewSession(m.availableSkills, &m.config.Tools)[0])
+		m.messages = refreshSystemPrompt(sess.Messages, systemPrompt(false, m.availableSkills, &m.config.Tools))
 		m.loadTurns(sess.Turns)
 		m.announcedMode = lastAnnouncedMode(m.messages)
 		m.policy.ResetGrants()
@@ -1540,6 +1580,7 @@ func (m *SimpleModel) RenderSessions(args []string) tea.Cmd {
 		m.endRun()
 		m.resetDisplayHeader()
 		m.restoreSessionDisplay()
+		m.restoreThreads()
 		m.viewport.GotoBottom()
 
 		m.AddDisplayContent(lipgloss.NewStyle().
@@ -1557,6 +1598,14 @@ func (m *SimpleModel) RenderSessions(args []string) tea.Cmd {
 			m.AddDisplayContent(lipgloss.NewStyle().
 				Foreground(lipgloss.Color("#FF3333")).
 				Render("Cannot delete the currently active session."), "")
+			return nil
+		}
+		closed, err := thread.Discard(target)
+		for _, line := range closed {
+			m.showHint(line)
+		}
+		if err != nil {
+			m.showError(fmt.Errorf("the session is kept, because its threads could not be closed: %w", err))
 			return nil
 		}
 		if err := session.Delete(target); err != nil {
@@ -1589,6 +1638,9 @@ func (m *SimpleModel) RenderTools() tea.Cmd {
 	sb.WriteString("Available Tools and Approval Policy:\n")
 	for _, d := range defs {
 		name := d.Function.Name
+		if tools.IsThreadTool(name) && !m.orchestrating() {
+			continue
+		}
 		policy := "asks for approval"
 		switch {
 		case name == "execute_command" && !m.config.Tools.Yolo:
@@ -1735,9 +1787,15 @@ func (m *SimpleModel) addUserMessage(content string, images ...api.Image) {
 	m.saveSession()
 }
 
-func (m *SimpleModel) callNeedsApproval(tc api.ToolCall) bool {
-	return m.policy.Denied(tc) == "" && !m.policy.AutoApproved(tc)
+func needsApproval(policy *agent.Policy, tc api.ToolCall) bool {
+	return policy.Denied(tc) == "" && !policy.AutoApproved(tc)
 }
+
+func (m *SimpleModel) callNeedsApproval(tc api.ToolCall) bool { return needsApproval(m.policy, tc) }
+
+// typingPause is how long the user has to rest before a key answers an approval
+// that appeared while they were typing.
+const typingPause = time.Second
 
 func (m *SimpleModel) needsApproval() bool {
 	return slices.ContainsFunc(m.pendingToolCalls, m.callNeedsApproval)
@@ -1745,6 +1803,7 @@ func (m *SimpleModel) needsApproval() bool {
 
 func (m *SimpleModel) askForApproval() {
 	m.waitingForApproval = true
+	m.typedInto = time.Since(m.lastKey) < typingPause
 	m.showApprovalDetail = false
 	m.statusMsg = "Approve? [y] once  [s] for this session  [n] reject  [d] details"
 	m.viewport.GotoBottom()
@@ -1753,7 +1812,7 @@ func (m *SimpleModel) askForApproval() {
 // allowPendingForSession remembers the approval of the pending calls.
 func (m *SimpleModel) allowPendingForSession() {
 	for _, tc := range m.pendingApprovalCalls() {
-		m.allowForSession(tc)
+		m.allowForSession(m.policy, tc)
 	}
 }
 
@@ -1833,6 +1892,7 @@ func (m *SimpleModel) AddDisplayContent(content ...string) {
 
 // Close stops MCP servers, subagents and background commands.
 func (m *SimpleModel) Close() {
+	m.closeThreads()
 	tools.CancelAllRunningSubagents()
 	tools.StopBackgroundCommands()
 	m.mcp.Close()

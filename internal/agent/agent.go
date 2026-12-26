@@ -8,13 +8,16 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/tokuhirom/ashron/internal/api"
 	"github.com/tokuhirom/ashron/internal/config"
 	contextmgr "github.com/tokuhirom/ashron/internal/context"
 	"github.com/tokuhirom/ashron/internal/snapshot"
 	"github.com/tokuhirom/ashron/internal/subagent"
+	"github.com/tokuhirom/ashron/internal/thread"
 	"github.com/tokuhirom/ashron/internal/tools"
 )
 
@@ -35,6 +38,13 @@ type Agent struct {
 	// Subagents are the subagents of this conversation; nil if there are none.
 	Subagents   *subagent.Manager
 	subagentCfg SubagentConfig
+
+	// Threads are the threads of the orchestrator; nil if this agent is none.
+	Threads *thread.Manager
+
+	// Dir is where the tools work, if it is not the working directory of the
+	// process.
+	Dir string
 
 	// Snapshots records which files the tools change; nil if nobody needs it.
 	Snapshots *snapshot.Recorder
@@ -67,6 +77,9 @@ func (a *Agent) WithModel(client *api.Client, ctxCfg *config.ContextConfig) *Age
 	if b.Subagents != nil {
 		b.Subagents.SetRunner(b.runSubagent)
 	}
+	if b.Threads != nil {
+		b.Threads.SetRunner(b.runThread)
+	}
 	return &b
 }
 
@@ -80,6 +93,9 @@ type Events struct {
 	Completion func(*api.Completion)
 	ToolStart  func(api.ToolCall)
 	ToolEnd    func(api.ToolCall, api.ToolResult)
+
+	// Incoming returns messages to add to the conversation before the next request.
+	Incoming func() []api.Message
 
 	// Approve asks the user about a call that is not approved automatically.
 	// Without it such calls are rejected.
@@ -103,10 +119,18 @@ func (e *Events) notice(s string) {
 func (a *Agent) Tools(ctx context.Context) []api.Tool {
 	return slices.DeleteFunc(a.Exec.Tools(ctx), func(t api.Tool) bool {
 		name := t.Function.Name
-		return (a.ToolFilter != nil && !a.ToolFilter(name)) ||
+		return !a.offers(name) ||
 			(name == tools.AskUserTool && !a.CanAsk) ||
 			a.Policy.toolDenied(name)
 	})
+}
+
+// offers reports whether this agent has the tool.
+func (a *Agent) offers(name string) bool {
+	if tools.IsThreadTool(name) && a.Threads == nil {
+		return false
+	}
+	return a.ToolFilter == nil || a.ToolFilter(name)
 }
 
 // Turn requests one reply from the model. It returns the conversation, which
@@ -221,17 +245,24 @@ func (a *Agent) Compact(ctx context.Context, messages []api.Message) ([]api.Mess
 // message that reports it to the model.
 func (a *Agent) RunTool(ctx context.Context, tc api.ToolCall) (api.ToolResult, api.Message) {
 	name := tc.Function.Name
-	if a.ToolFilter != nil && !a.ToolFilter(name) {
+	if !a.offers(name) {
 		return rejected(tc, "this tool is not available")
 	}
 	if reason := a.Policy.Denied(tc); reason != "" {
 		return rejected(tc, reason)
+	}
+	if a.Dir != "" {
+		tc = tools.ResolvePaths(tc, a.Dir)
+		ctx = tools.WithWorkspace(ctx, a.Dir)
 	}
 	var result api.ToolResult
 	if mayChangeFiles(tc) {
 		a.Snapshots.Track(func() { result = a.Exec.Execute(ctx, tc) })
 	} else {
 		result = a.Exec.Execute(ctx, tc)
+	}
+	if a.Dir != "" && (name == "find_files" || name == "grep_files") {
+		result.Output = strings.ReplaceAll(result.Output, a.Dir+string(filepath.Separator), "")
 	}
 	msg := api.NewToolMessage(tc.ID, tools.FitToolResult(name, result.Output, a.MaxTokens))
 	msg.Images = result.Images
@@ -262,6 +293,9 @@ func (a *Agent) Run(ctx context.Context, messages []api.Message, ev Events) ([]a
 	for turn := 1; ; turn++ {
 		if a.MaxTurns > 0 && turn > a.MaxTurns {
 			return messages, ErrMaxTurns
+		}
+		if ev.Incoming != nil {
+			messages = append(slices.Clip(messages), ev.Incoming()...)
 		}
 		next, completion, err := a.Turn(ctx, messages, ev)
 		messages = next
@@ -303,7 +337,11 @@ func (a *Agent) approveAndRun(ctx context.Context, tc api.ToolCall, ev Events) (
 	if ctx.Err() != nil {
 		return api.ToolResult{}, api.Message{}, ctx.Err()
 	}
-	if a.Policy.Denied(tc) == "" && !a.Policy.AutoApproved(tc) {
+	asked := tc
+	if a.Dir != "" {
+		tc = tools.ResolvePaths(tc, a.Dir)
+	}
+	if a.offers(tc.Function.Name) && a.Policy.Denied(tc) == "" && !a.Policy.AutoApproved(tc) {
 		if ev.Approve == nil {
 			result, msg := rejected(tc, "it needs approval, and nobody can approve it here")
 			return result, msg, nil
@@ -318,7 +356,7 @@ func (a *Agent) approveAndRun(ctx context.Context, tc api.ToolCall, ev Events) (
 		}
 	}
 	if ev.ToolStart != nil {
-		ev.ToolStart(tc)
+		ev.ToolStart(asked)
 	}
 	result, msg := a.RunTool(ctx, tc)
 	return result, msg, nil

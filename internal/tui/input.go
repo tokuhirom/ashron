@@ -26,6 +26,10 @@ func (m *SimpleModel) submit(input string) tea.Cmd {
 		m.textarea.SetValue("")
 		return m.answerQuestion(input)
 	}
+	if name, rest, _ := strings.Cut(strings.TrimSpace(input), " "); name == "/threads" {
+		m.textarea.SetValue("")
+		return m.cmdThreads(rest)
+	}
 	isCommand := strings.HasPrefix(input, "/") || strings.HasPrefix(input, "!")
 	if m.loading {
 		if isCommand {

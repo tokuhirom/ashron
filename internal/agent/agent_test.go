@@ -237,7 +237,7 @@ func TestWorkerSubagentEditsAfterApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	snap := spawn(t, a, def, SubagentConfig{Approve: func(_ context.Context, id string, tc api.ToolCall) (bool, error) {
+	snap := spawn(t, a, def, SubagentConfig{Approve: func(_ context.Context, id string, _ *Policy, tc api.ToolCall) (bool, error) {
 		if id != "subagent-1" {
 			t.Errorf("id = %q", id)
 		}

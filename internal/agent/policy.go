@@ -45,6 +45,9 @@ type Access struct {
 // for concurrent use.
 type Policy struct {
 	cfg *config.ToolsConfig
+	// parent is set for the policy of a worktree, which shares the mode and the
+	// grants of its parent.
+	parent *Policy
 
 	mu        sync.Mutex
 	workspace string
@@ -57,6 +60,21 @@ type Policy struct {
 func NewPolicy(cfg *config.ToolsConfig, workspace string) *Policy {
 	p := &Policy{cfg: cfg, workspace: workspace, mode: ModeDefault}
 	p.ResetGrants()
+	return p
+}
+
+// ForWorktree returns the policy for an agent that works in its own worktree.
+// Edits there need no approval, because the user's files are not affected. What
+// the user has allowed for the session is shared in both directions.
+func (p *Policy) ForWorktree(dir string) *Policy {
+	return &Policy{cfg: p.cfg, workspace: dir, parent: p}
+}
+
+// grants returns the policy that holds the grants.
+func (p *Policy) grants() *Policy {
+	if p.parent != nil {
+		return p.parent
+	}
 	return p
 }
 
@@ -77,6 +95,12 @@ func (p *Policy) SetMode(m Mode) {
 
 // Mode returns the current mode.
 func (p *Policy) Mode() Mode {
+	if p.parent != nil {
+		if p.parent.Mode() == ModePlan {
+			return ModePlan
+		}
+		return ModeAutoEdit
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.mode
@@ -109,6 +133,13 @@ var harmlessTools = map[string]bool{
 	"get_subagent_log":    true,
 	"send_subagent_input": true,
 	"close_subagent":      true,
+	// Threads are bound by a policy like this one and keep to their worktrees.
+	"start_thread":   true,
+	"message_thread": true,
+	"read_thread":    true,
+	"list_threads":   true,
+	"stop_thread":    true,
+	"close_thread":   true,
 }
 
 // Denied returns why a tool call must not run at all, or "".
@@ -124,7 +155,7 @@ func (p *Policy) Denied(tc api.ToolCall) string {
 			}
 		}
 	}
-	if p.Mode() == ModePlan && IsEditTool(tc.Function.Name) {
+	if p.Mode() == ModePlan && (IsEditTool(tc.Function.Name) || tc.Function.Name == tools.MergeThreadTool) {
 		return "plan mode is active, so files cannot be edited. Present the plan; the user leaves plan mode when they want it carried out."
 	}
 	return ""
@@ -157,7 +188,7 @@ func (p *Policy) deniedCommand(command string) string {
 // mayChangeFiles reports whether a tool call can change files in the workspace.
 func mayChangeFiles(tc api.ToolCall) bool {
 	name := tc.Function.Name
-	return IsEditTool(name) || name == "execute_command" || strings.HasPrefix(name, mcp.ToolPrefix)
+	return IsEditTool(name) || name == "execute_command" || name == tools.MergeThreadTool || strings.HasPrefix(name, mcp.ToolPrefix)
 }
 
 // AutoApproved reports whether a tool call may run without asking the user.
@@ -294,29 +325,32 @@ func (p *Policy) AllowForSession(tc api.ToolCall) string {
 	if access, outside, err := p.ExternalAccess(tc); err != nil {
 		return ""
 	} else if outside && tc.Function.Name != "execute_command" {
-		p.mu.Lock()
-		p.fs[access.Kind][access.Scope] = true
-		p.mu.Unlock()
+		g := p.grants()
+		g.mu.Lock()
+		g.fs[access.Kind][access.Scope] = true
+		g.mu.Unlock()
 		if IsEditTool(tc.Function.Name) {
 			return fmt.Sprintf("%s access below %s", access.Kind, access.Scope)
 		}
 	} else if IsEditTool(tc.Function.Name) {
 		return ""
 	}
-	key := callKey(tc)
-	p.mu.Lock()
-	p.calls[key] = true
-	p.mu.Unlock()
+	key := p.callKey(tc)
+	g := p.grants()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.calls[key] = true
 	return key
 }
 
 func (p *Policy) callGranted(tc api.ToolCall) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.calls[callKey(tc)]
+	g := p.grants()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.calls[p.callKey(tc)]
 }
 
-func callKey(tc api.ToolCall) string {
+func (p *Policy) callKey(tc api.ToolCall) string {
 	if tc.Function.Name != "execute_command" {
 		return tc.Function.Name
 	}
@@ -325,7 +359,7 @@ func callKey(tc api.ToolCall) string {
 		return ""
 	}
 	key := "$ " + args.Command
-	if args.WorkingDir != "" {
+	if args.WorkingDir != "" && (p.parent == nil || args.WorkingDir != p.workspace) {
 		key += " (in " + args.WorkingDir + ")"
 	}
 	if strings.EqualFold(strings.TrimSpace(args.SandboxMode), "off") {
@@ -335,9 +369,10 @@ func callKey(tc api.ToolCall) string {
 }
 
 func (p *Policy) granted(a Access) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for scope := range p.fs[a.Kind] {
+	g := p.grants()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for scope := range g.fs[a.Kind] {
 		if pathWithin(scope, a.Scope) {
 			return true
 		}

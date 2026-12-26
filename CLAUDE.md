@@ -61,5 +61,6 @@ go test ./internal/api/ -run TestIntegration -v -timeout 10m
 - `internal/context/` — Context management with staged compaction
 - `internal/config/` — YAML config loading
 - `internal/subagent/` — Subagent definitions (`.ashron/agents/*.md`) and lifecycle; how they run is in `internal/agent/subagent.go`
+- `internal/thread/` — Threads of the orchestrator: storage, Git worktrees, merging. How they run is in `internal/agent/thread.go`; their tools get absolute paths from `tools.ResolvePaths`, so a new tool with a path or a working directory must be added there
 - `internal/snapshot/` — File snapshots for `/undo`. `Agent.RunTool` records every tool that `mayChangeFiles`; a new kind of tool that changes files must be added there
 - `internal/mcp/` — MCP client (official Go SDK); its tools are named `mcp__<server>__<tool>`

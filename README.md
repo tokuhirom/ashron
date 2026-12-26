@@ -23,6 +23,7 @@ Ashron is a TUI-based AI coding assistant for developers. It provides an interac
 - **AGENTS.md** - [AGENTS.md](https://agents.md) supported.
 - **ACP Support** - Run as an [Agent Client Protocol](https://agentclientprotocol.com/) server for JetBrains IDE and Zed integration
 - **Subagents** - Research and self-contained changes run in parallel, each with its own context window; define your own kinds of agents
+- **Orchestrator** - `/orchestrate` turns Ashron into a coordinator that splits your request into threads, which work in parallel on their own Git branches
 - **MCP Client Support** - The model can use the tools of external [Model Context Protocol](https://modelcontextprotocol.io/) servers (stdio and HTTP, with OAuth login)
 
 ## Installation
@@ -166,6 +167,8 @@ Each part of a command such as `git add . && make` has to match `auto_approve_co
 - `/tools` - Show tools and approval policy
 - `/mcp [reconnect|login <server>|logout <server>]` - Show the MCP servers and their tools, connect to them again, or [log in](#mcp-login)
 - `/agents` - List the kinds of subagents and those of this session
+- `/orchestrate [on|off]` - Delegate work to parallel threads (see [Orchestrator](#orchestrator))
+- `/threads [show <id>|diff <id>|send <id> <message>|stop <id>|close <id>]` - Show the threads, talk to one directly, stop or remove it. Also works while Ashron is busy
 - `/skills` - List locally available skills (see [Skills](#skills))
 - `/commands` - List discovered custom slash commands
 - `/model [name]` - Show available models or switch to a different model
@@ -180,10 +183,10 @@ Each part of a command such as `git add . && make` has to match `auto_approve_co
 - `Shift+Tab` - Toggle collaboration mode (`Default` / `Accept edits` / `Plan`)
 - `Ctrl+J` - Insert new line in input
 - `Esc` - Stop the current request or command / reject pending tool calls / close command completion
-- `Ctrl+C` - Cancel all running operations (API + subagents) or exit
+- `Ctrl+C` - Cancel all running operations (API, subagents and threads) or exit
 - `Ctrl+P` / `Ctrl+N`, `PgUp` / `PgDn` - Scroll
 - `y` / `s` / `n` / `d` - Approve once / approve and remember for this session / reject / toggle details for pending tool calls
-- `Ctrl+Y` / `Ctrl+S` / `Ctrl+R` - Approve once / allow for this session / reject a tool call of a subagent
+- `Ctrl+Y` / `Ctrl+S` / `Ctrl+R` - Approve once / allow for this session / reject a tool call of a subagent or thread
 - `Tab` / `Up` / `Down` - Navigate command completion
 
 In `Plan` mode, assistant responses are automatically saved under `~/.local/share/ashron/plans/` (or `$XDG_DATA_HOME/ashron/plans`).
@@ -241,6 +244,31 @@ See [Subagents](#subagents).
 - **wait_subagent** - Wait for one or more subagents and get their reports
 - **list_subagents** - List subagents and their status
 - **close_subagent** - Close a subagent and release resources
+
+### Orchestrator
+
+Only available after `/orchestrate`, see [Orchestrator](#orchestrator).
+
+- **start_thread**, **message_thread** - Start a thread, or send it another message
+- **read_thread**, **list_threads** - Read the report and the changes of a thread, or list all of them
+- **merge_thread** - Merge the changes of a thread into your current branch, after your approval
+- **stop_thread**, **close_thread** - Stop a thread, or remove it with its worktree
+
+## Orchestrator
+
+With `/orchestrate`, or when started with `ashron --orchestrate`, Ashron does not change files itself. It splits your request into threads, reads their reports, asks them for corrections and merges the results. You keep talking to the orchestrator while up to six threads work in parallel. It goes on by itself when a thread has finished.
+
+- Every thread has its own conversation, Git worktree and branch (`ashron/<session>/thread-1`), so threads neither disturb each other nor touch your files. The worktrees are in `$XDG_DATA_HOME/ashron/worktrees`.
+- Threads start from the last commit. They don't see your uncommitted changes, or ignored files such as `node_modules`.
+- Edits inside its worktree need no approval, except in plan mode. For commands the usual rules apply: the request appears above the input, and you answer with `Ctrl+Y`, `Ctrl+S` or `Ctrl+R`. "Allow for this session" covers all threads.
+- When a thread ends a run, Ashron commits its changes on its branch. Nothing gets into your branch before you approve `merge_thread`, which makes a merge commit. If there are conflicts, your files stay as they are and the thread resolves them on its own branch. These commits are not signed and run no Git hooks.
+- `/undo` restores the files that a merge has changed, but does not remove the merge commit.
+- Threads only work while the TUI is open. They stop when you exit and come back with `--resume` or `--continue`; tell the orchestrator to let them go on.
+- A closed thread's branch is deleted only if it is merged into your current branch.
+- The orchestrator can choose an [agent](#subagents) for a thread, for example one with a smaller model. The orchestrator itself needs a capable model.
+- MCP servers run outside of the worktrees. One that edits files changes your working directory.
+
+A Git repository with at least one commit and Git 2.38 or later are required.
 
 ## Subagents
 

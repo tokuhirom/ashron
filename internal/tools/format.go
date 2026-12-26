@@ -30,7 +30,11 @@ func formatEdited(ctx context.Context, cfg *config.ToolsConfig, argsJSON string)
 	if err != nil {
 		return ""
 	}
-	f, ok := findFormatter(cfg.Formatters, path)
+	workspace, err := workspaceDir(ctx)
+	if err != nil {
+		return ""
+	}
+	f, ok := findFormatter(cfg.Formatters, workspace, path)
 	if !ok {
 		return ""
 	}
@@ -63,20 +67,16 @@ func formatEdited(ctx context.Context, cfg *config.ToolsConfig, argsJSON string)
 }
 
 // findFormatter returns the first formatter that can handle the file. Files
-// outside the working directory are not writable in the sandbox.
-func findFormatter(formatters []config.Formatter, path string) (config.Formatter, bool) {
-	cwd, err := os.Getwd()
-	if err != nil {
-		return config.Formatter{}, false
-	}
-	if real, err := filepath.EvalSymlinks(cwd); err == nil {
-		cwd = real
+// outside the workspace are not writable in the sandbox.
+func findFormatter(formatters []config.Formatter, workspace, path string) (config.Formatter, bool) {
+	if real, err := filepath.EvalSymlinks(workspace); err == nil {
+		workspace = real
 	}
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return config.Formatter{}, false
 	}
-	if rel, err := filepath.Rel(cwd, real); err != nil || !filepath.IsLocal(rel) {
+	if rel, err := filepath.Rel(workspace, real); err != nil || !filepath.IsLocal(rel) {
 		return config.Formatter{}, false
 	}
 	for _, f := range formatters {
@@ -86,7 +86,7 @@ func findFormatter(formatters []config.Formatter, path string) (config.Formatter
 		if _, err := exec.LookPath(f.Command[0]); err != nil {
 			continue
 		}
-		exists := func(name string) bool { _, err := os.Stat(name); return err == nil }
+		exists := func(name string) bool { _, err := os.Stat(filepath.Join(workspace, name)); return err == nil }
 		if len(f.Requires) == 0 || slices.ContainsFunc(f.Requires, exists) {
 			return f, true
 		}

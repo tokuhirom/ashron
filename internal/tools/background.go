@@ -106,8 +106,8 @@ func startBackground(ctx context.Context, cfg *config.ToolsConfig, toolCallID st
 		return errorResult(toolCallID, fmt.Errorf("%d background commands are already running; stop one with stop_command first", running))
 	}
 
-	// Not derived from ctx: the command outlives this call.
-	runCtx, cancel := context.WithCancel(context.Background())
+	// The command outlives this call.
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	cmd, _, err := buildShellCommand(runCtx, cfg, args, args.Command, args.WorkingDir)
 	if err != nil {
 		cancel()
