@@ -450,7 +450,7 @@ func (m *SimpleModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 		m.textarea.SetWidth(msg.Width - 2)
 		m.viewport.SetWidth(msg.Width - 2)
-		m.viewport.SetHeight(msg.Height - 8)
+		m.setViewportHeight(msg.Height - 8)
 		// On resume, scroll to bottom once the viewport has a real size.
 		if m.isResume && !m.scrolledToBottom {
 			m.updateViewportContent()
@@ -717,7 +717,7 @@ func (m *SimpleModel) View() tea.View {
 	footer := m.renderFooter()
 	completion := m.renderCompletion()
 
-	m.viewport.SetHeight(m.height - lipgloss.Height(footer) - lipgloss.Height(completion) - 3)
+	m.setViewportHeight(m.height - lipgloss.Height(footer) - lipgloss.Height(completion) - 3)
 	m.updateViewportContent()
 	viewportContent := m.viewport.View() + "\n\n"
 
@@ -1372,6 +1372,17 @@ func lastAnnouncedMode(messages []api.Message) agent.Mode {
 		}
 	}
 	return agent.ModeDefault
+}
+
+// setViewportHeight resizes the viewport. If the end of the conversation was
+// visible, it stays visible: the viewport keeps its top line when it shrinks, and
+// would otherwise stop following the output when the footer grows.
+func (m *SimpleModel) setViewportHeight(height int) {
+	follow := m.viewport.AtBottom()
+	m.viewport.SetHeight(height)
+	if follow {
+		m.viewport.GotoBottom()
+	}
 }
 
 // updateViewportContent updates the viewport with current display content.
