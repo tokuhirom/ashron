@@ -2,7 +2,6 @@ package skills
 
 import (
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -21,40 +20,125 @@ type Skill struct {
 	Dir         string // skill directory absolute path
 }
 
-func Discover() []Skill {
-	roots := discoverRoots()
-	seen := make(map[string]struct{})
-	var out []Skill
+// Ignored is something in a skills directory that cannot be used as a skill.
+type Ignored struct {
+	Path   string
+	Reason string
+}
 
-	for _, root := range roots {
-		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-			if err != nil || d == nil || d.IsDir() {
-				return nil
-			}
-			if d.Name() != "SKILL.md" {
-				return nil
-			}
-			skill, err := parseSkill(path)
-			if err != nil {
-				// Skip invalid skills silently; users can still inspect files directly.
-				return nil
-			}
-			if _, ok := seen[skill.Name]; ok {
-				return nil
-			}
-			seen[skill.Name] = struct{}{}
-			out = append(out, skill)
-			return nil
-		})
+// maxLinkedDepth limits how far below a symbolic link skills are searched, so a
+// link to a large tree such as the home directory does not stall the startup.
+const maxLinkedDepth = 3
+
+// Discover returns the usable skills, sorted by name.
+func Discover() []Skill {
+	found, _ := Scan()
+	return found
+}
+
+// Scan returns the usable skills, sorted by name, and the ones it ignored, in the
+// order they were found.
+func Scan() ([]Skill, []Ignored) {
+	s := scanner{
+		byName: make(map[string]Skill),
+		files:  make(map[string]struct{}),
+	}
+	for _, root := range discoverRoots() {
+		s.dirs = make(map[string]struct{})
+		s.walk(root, root, false, -1)
 	}
 
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Name == out[j].Name {
-			return out[i].Path < out[j].Path
-		}
-		return out[i].Name < out[j].Name
+	sort.Slice(s.found, func(i, j int) bool {
+		return s.found[i].Name < s.found[j].Name
 	})
-	return out
+	return s.found, s.ignored
+}
+
+type scanner struct {
+	found   []Skill
+	ignored []Ignored
+	byName  map[string]Skill
+	files   map[string]struct{} // resolved paths of the SKILL.md files seen
+	dirs    map[string]struct{} // resolved paths of the directories seen in this root
+}
+
+func (s *scanner) ignore(path string, err error) {
+	s.ignored = append(s.ignored, Ignored{Path: path, Reason: err.Error()})
+}
+
+// walk looks for skills in dir, whose path without links is real. inSkill is set
+// below a directory with a SKILL.md: links there are the skill's own files and are
+// not followed. depth is the number of levels left to descend, negative for no limit.
+func (s *scanner) walk(dir, real string, inSkill bool, depth int) {
+	if _, ok := s.dirs[real]; ok {
+		return // a loop, or a second link to the same directory
+	}
+	s.dirs[real] = struct{}{}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		s.ignore(dir, err)
+		return
+	}
+	for _, entry := range entries {
+		if entry.Name() == "SKILL.md" && !entry.IsDir() {
+			s.add(filepath.Join(dir, entry.Name()))
+			inSkill = true
+		}
+	}
+
+	for _, entry := range entries {
+		if entry.Name() == "SKILL.md" && !entry.IsDir() {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		switch {
+		case entry.IsDir():
+			if depth != 0 {
+				s.walk(path, filepath.Join(real, entry.Name()), inSkill, depth-1)
+			}
+		case entry.Type()&os.ModeSymlink != 0 && !inSkill && depth != 0:
+			target, err := filepath.EvalSymlinks(path)
+			if err != nil {
+				s.ignore(path, fmt.Errorf("broken symbolic link: %w", err))
+				continue
+			}
+			if st, err := os.Stat(target); err != nil || !st.IsDir() {
+				continue
+			}
+			left := maxLinkedDepth
+			if depth > 0 {
+				left = depth - 1
+			}
+			s.walk(path, target, false, left)
+		}
+	}
+}
+
+// add records the SKILL.md at path as a skill or as ignored.
+func (s *scanner) add(path string) {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		s.ignore(path, err)
+		return
+	}
+	// Linking one skill into several skills directories is common and no mistake.
+	if _, ok := s.files[real]; ok {
+		return
+	}
+	s.files[real] = struct{}{}
+
+	skill, err := parseSkill(path)
+	if err != nil {
+		s.ignore(path, err)
+		return
+	}
+	if first, ok := s.byName[skill.Name]; ok {
+		s.ignore(path, fmt.Errorf("the name %q is already used by %s", skill.Name, first.Path))
+		return
+	}
+	s.byName[skill.Name] = skill
+	s.found = append(s.found, skill)
 }
 
 // discoverRoots returns the directories with skills. The first one that defines a
@@ -83,7 +167,7 @@ func discoverRoots() []string {
 		}
 		abs := root
 		if p, err := filepath.EvalSymlinks(root); err == nil {
-			abs = p // WalkDir does not follow links
+			abs = p // the same directory may be reachable by several paths
 		}
 		if _, ok := seen[abs]; ok {
 			continue
@@ -104,6 +188,11 @@ type skillFrontmatter struct {
 var skillNameRE = regexp.MustCompile(`^[a-z0-9-]{1,64}$`)
 
 func parseSkill(path string) (Skill, error) {
+	if st, err := os.Stat(path); err != nil {
+		return Skill{}, err
+	} else if !st.Mode().IsRegular() {
+		return Skill{}, fmt.Errorf("not a regular file") // reading a pipe would block
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Skill{}, err
@@ -151,11 +240,11 @@ func validateFrontmatter(meta skillFrontmatter) error {
 	name := strings.TrimSpace(meta.Name)
 	desc := strings.TrimSpace(meta.Description)
 	if !skillNameRE.MatchString(name) {
-		return fmt.Errorf("invalid skill name: %q", meta.Name)
+		return fmt.Errorf("invalid name %q: use 1 to 64 of a-z, 0-9 and '-'", meta.Name)
 	}
 	lowerName := strings.ToLower(name)
 	if strings.Contains(lowerName, "anthropic") || strings.Contains(lowerName, "claude") {
-		return fmt.Errorf("skill name contains reserved word")
+		return fmt.Errorf("invalid name %q: it must not contain \"claude\" or \"anthropic\"", meta.Name)
 	}
 	if containsXMLLikeTag(name) {
 		return fmt.Errorf("skill name contains XML-like tag")
@@ -167,7 +256,7 @@ func validateFrontmatter(meta skillFrontmatter) error {
 		return fmt.Errorf("description exceeds 1024 characters")
 	}
 	if containsXMLLikeTag(desc) {
-		return fmt.Errorf("description contains XML-like tag")
+		return fmt.Errorf("description must not contain both '<' and '>'")
 	}
 	return nil
 }

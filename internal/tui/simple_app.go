@@ -101,6 +101,7 @@ type SimpleModel struct {
 	sessionCompletionTokens int
 
 	availableSkills         []skills.Skill
+	ignoredSkills           []skills.Ignored
 	availableCustomCommands []customcmd.Command
 
 	// announcedMode is the mode the model was last told about.
@@ -203,7 +204,7 @@ func NewSimpleModel(cfg *config.Config, sess *session.Session) (*SimpleModel, er
 	vp.MouseWheelEnabled = true
 
 	isResume := sess != nil
-	availableSkills := skills.Discover()
+	availableSkills, ignoredSkills := skills.Scan()
 	availableCustomCommands := customcmd.Discover()
 
 	messages := []api.Message{systemPrompt(false, availableSkills, &cfg.Tools)}
@@ -236,6 +237,7 @@ func NewSimpleModel(cfg *config.Config, sess *session.Session) (*SimpleModel, er
 		ready:                   true,
 		commandRegistry:         commandRegistry,
 		availableSkills:         availableSkills,
+		ignoredSkills:           ignoredSkills,
 		availableCustomCommands: availableCustomCommands,
 		announcedMode:           agent.ModeDefault,
 		displayContent:          initDisplay,
@@ -1722,7 +1724,7 @@ func (m *SimpleModel) RenderCustomCommands() tea.Cmd {
 }
 
 func (m *SimpleModel) RenderSkills() tea.Cmd {
-	if len(m.availableSkills) == 0 {
+	if len(m.availableSkills) == 0 && len(m.ignoredSkills) == 0 {
 		msg := lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#626262")).
 			Render("No skills found. Add them under .ashron/skills, .agents/skills or $XDG_CONFIG_HOME/ashron/skills.")
@@ -1731,13 +1733,23 @@ func (m *SimpleModel) RenderSkills() tea.Cmd {
 	}
 
 	var sb strings.Builder
-	sb.WriteString("Available Skills:\n")
+	if len(m.availableSkills) > 0 {
+		sb.WriteString("Available Skills:\n")
+	}
 	for _, skill := range m.availableSkills {
 		if skill.Description != "" {
 			fmt.Fprintf(&sb, "  - %s: %s\n    %s\n", skill.Name, skill.Description, skill.Path)
 		} else {
 			fmt.Fprintf(&sb, "  - %s\n    %s\n", skill.Name, skill.Path)
 		}
+	}
+	if len(m.ignoredSkills) > 0 {
+		sb.WriteString("Ignored Skills:\n")
+	}
+	for _, skill := range m.ignoredSkills {
+		// Parse errors can span lines.
+		reason := strings.Join(strings.Fields(skill.Reason), " ")
+		fmt.Fprintf(&sb, "  - %s\n    %s\n", skill.Path, reason)
 	}
 
 	msg := lipgloss.NewStyle().
