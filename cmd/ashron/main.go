@@ -38,15 +38,16 @@ var (
 )
 
 var cli struct {
-	APIKey   string `help:"API key for the active provider (overrides config)" name:"api-key"`
-	Model    string `help:"Model to use (overrides config)"`
-	BaseURL  string `help:"API base URL (overrides config)" name:"base-url"`
-	Log      string `help:"Path to log file for debugging"`
-	Debug    bool   `help:"Enable debug logging to $XDG_DATA_HOME/ashron/logs"`
-	Yolo     bool   `help:"Disable sandbox and require no tool approvals (dangerous)"`
-	Resume   string `help:"Resume a previous session by ID" name:"resume"`
-	Continue bool   `help:"Continue the last session of the current directory" name:"continue" short:"c"`
-	Pick     bool   `help:"Show interactive session picker to resume a previous session" name:"pick"`
+	APIKey      string `help:"API key for the active provider (overrides config)" name:"api-key"`
+	Model       string `help:"Model to use (overrides config)"`
+	BaseURL     string `help:"API base URL (overrides config)" name:"base-url"`
+	Log         string `help:"Path to log file for debugging"`
+	Debug       bool   `help:"Enable debug logging to $XDG_DATA_HOME/ashron/logs"`
+	Yolo        bool   `help:"Disable sandbox and require no tool approvals (dangerous)"`
+	SandboxMode string `help:"How to isolate commands: auto, off, or external if Ashron itself runs in a sandbox (overrides config)" name:"sandbox-mode" env:"ASHRON_SANDBOX_MODE" enum:"auto,off,external," default:""`
+	Resume      string `help:"Resume a previous session by ID" name:"resume"`
+	Continue    bool   `help:"Continue the last session of the current directory" name:"continue" short:"c"`
+	Pick        bool   `help:"Show interactive session picker to resume a previous session" name:"pick"`
 
 	Print    string   `help:"Run one prompt without the TUI and print the answer. Use - to read the prompt from stdin" short:"p" placeholder:"PROMPT"`
 	File     []string `help:"With --print: attach an image or a text file. Can be repeated" short:"f" name:"file" type:"existingfile" sep:"none"`
@@ -101,9 +102,12 @@ func main() {
 			cfg.Providers[provName] = prov
 		}
 	}
+	if cli.SandboxMode != "" {
+		cfg.Tools.SandboxMode = cli.SandboxMode
+	}
 	if cli.Yolo {
 		cfg.Tools.Yolo = true
-		cfg.Tools.SandboxMode = "off"
+		cfg.Tools.SandboxMode = tools.EffectiveSandboxMode(&cfg.Tools, tools.ExecuteCommandArgs{})
 	}
 
 	// Validate configuration

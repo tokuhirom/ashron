@@ -116,7 +116,7 @@ func (m *SimpleModel) renderSubagents() string {
 	if n := len(m.subagentApprovals); n > 1 {
 		title += fmt.Sprintf("  (1 of %d)", n)
 	}
-	if danger, reason := approvalDanger(req.call); danger {
+	if danger, reason := approvalDanger(&m.config.Tools, req.call); danger {
 		title = lipgloss.NewStyle().Foreground(lipgloss.Color("#FF3333")).Bold(true).Render("[DANGER] "+title) + "\n" + reason
 	}
 	if access, outside, err := req.policy.ExternalAccess(req.call); err == nil && outside {
@@ -126,7 +126,7 @@ func (m *SimpleModel) renderSubagents() string {
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color("#FFA500")).
 		Padding(0, 1).
-		Render(title+"\n"+approvalWhy(req.call)+"\n[Ctrl+Y] Approve once   [Ctrl+S] Allow for session   [Ctrl+R] Reject") + "\n")
+		Render(title+"\n"+approvalWhy(&m.config.Tools, req.call)+"\n[Ctrl+Y] Approve once   [Ctrl+S] Allow for session   [Ctrl+R] Reject") + "\n")
 	return b.String()
 }
 

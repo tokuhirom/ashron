@@ -240,7 +240,7 @@ func buildShellCommand(
 		}
 	}
 
-	if sandboxMode == "off" {
+	if sandboxMode == config.SandboxOff || sandboxMode == config.SandboxExternal {
 		cmd := exec.CommandContext(ctx, "sh", "-c", command)
 		cmd.Dir = absWorkingDir
 		return cmd, "none", nil
@@ -258,12 +258,17 @@ func buildShellCommand(
 	}
 }
 
+// EffectiveSandboxMode returns the mode that a command runs in.
 func EffectiveSandboxMode(cfg *config.ToolsConfig, args ExecuteCommandArgs) string {
+	mode := strings.TrimSpace(strings.ToLower(cfg.SandboxMode))
+	if mode == config.SandboxExternal {
+		// A command cannot leave the sandbox around Ashron, nor does it need
+		// another one inside.
+		return mode
+	}
 	if cfg.Yolo {
 		return "off"
 	}
-
-	mode := strings.TrimSpace(strings.ToLower(cfg.SandboxMode))
 	if mode == "" {
 		mode = "auto"
 	}

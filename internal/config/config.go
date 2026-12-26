@@ -62,6 +62,16 @@ type ModelConfig struct {
 	Context  *ContextConfig
 }
 
+const (
+	// SandboxAuto runs every command in the sandbox of the OS.
+	SandboxAuto = "auto"
+	// SandboxOff runs commands without a sandbox.
+	SandboxOff = "off"
+	// SandboxExternal runs commands directly, because Ashron as a whole already
+	// runs in a sandbox, such as a Docker Sandbox or another VM.
+	SandboxExternal = "external"
+)
+
 type ToolsConfig struct {
 	AutoApproveTools    []string
 	AutoApproveCommands []string
@@ -75,7 +85,8 @@ type ToolsConfig struct {
 	// Formatters run after a file was edited. The first match is used.
 	Formatters []Formatter
 	// WebSearch is nil if no search provider is configured.
-	WebSearch   *WebSearchConfig
+	WebSearch *WebSearchConfig
+	// SandboxMode is SandboxAuto, SandboxOff or SandboxExternal.
 	SandboxMode string
 	Yolo        bool
 	MCPServers  map[string]MCPServerConfig
@@ -596,7 +607,7 @@ tools:
     - /^git (status|diff|log|show)( .*)?$/
   max_output_size: 50000
   command_timeout: 10m
-  sandbox_mode: auto
+  sandbox_mode: auto # auto, off or external (Ashron itself runs in a VM or container)
 
 # Default Context Management
 default_context:

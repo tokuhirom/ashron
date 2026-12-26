@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/tokuhirom/ashron/internal/api"
+	"github.com/tokuhirom/ashron/internal/config"
 )
 
 func TestCommandDanger(t *testing.T) {
@@ -36,7 +37,7 @@ func TestApprovalDangerForWriteFileSystemPath(t *testing.T) {
 	}
 
 	tc := api.ToolCall{Function: api.FunctionCall{Name: "write_file", Arguments: string(args)}}
-	got, reason := approvalDanger(tc)
+	got, reason := approvalDanger(&config.ToolsConfig{}, tc)
 	if !got {
 		t.Fatalf("approvalDanger should detect system path risk")
 	}

@@ -3,6 +3,8 @@ package tui
 import (
 	"strings"
 	"testing"
+
+	"github.com/tokuhirom/ashron/internal/config"
 )
 
 func TestBuildHeaderLinesIncludesVersionInfo(t *testing.T) {
@@ -12,7 +14,7 @@ func TestBuildHeaderLinesIncludesVersionInfo(t *testing.T) {
 	})
 
 	SetBuildInfo("1.2.3", "abc123", "2026-03-05")
-	lines := buildHeaderLines(false)
+	lines := buildHeaderLines(&config.ToolsConfig{})
 	joined := strings.Join(lines, "\n")
 	if !strings.Contains(joined, "v1.2.3") {
 		t.Fatalf("version string not found in header: %q", joined)

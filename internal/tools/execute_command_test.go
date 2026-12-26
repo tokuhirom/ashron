@@ -34,6 +34,16 @@ func TestBuildShellCommandSandboxOff(t *testing.T) {
 	}
 }
 
+func TestBuildShellCommandSandboxExternal(t *testing.T) {
+	t.Parallel()
+
+	_, backend, err := buildShellCommand(context.Background(), &config.ToolsConfig{SandboxMode: "external"},
+		ExecuteCommandArgs{SandboxMode: "auto"}, "echo hello", "")
+	if err != nil || backend != "none" {
+		t.Fatalf("got backend %q, error %v; want a plain command", backend, err)
+	}
+}
+
 func TestEffectiveSandboxMode(t *testing.T) {
 	t.Parallel()
 
@@ -55,6 +65,15 @@ func TestEffectiveSandboxMode(t *testing.T) {
 	yoloCfg := &config.ToolsConfig{SandboxMode: "auto", Yolo: true}
 	if got := EffectiveSandboxMode(yoloCfg, ExecuteCommandArgs{SandboxMode: "auto"}); got != "off" {
 		t.Fatalf("expected yolo to force off, got %q", got)
+	}
+
+	for _, yolo := range []bool{false, true} {
+		external := &config.ToolsConfig{SandboxMode: "external", Yolo: yolo}
+		for _, override := range []string{"", "auto", "off"} {
+			if got := EffectiveSandboxMode(external, ExecuteCommandArgs{SandboxMode: override}); got != "external" {
+				t.Fatalf("expected external to win over %q (yolo: %v), got %q", override, yolo, got)
+			}
+		}
 	}
 }
 

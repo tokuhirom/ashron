@@ -21,6 +21,7 @@ Ashron is a TUI-based AI coding assistant for developers. It provides an interac
 - **Session Management** - Continue the last session, pick one from a list, or manage them in the app
 - **Memory** - The model can keep notes for later sessions, per project or for all of them
 - **Safety First** - Tool approval system with danger hints and detail toggle
+- **Docker Sandboxes** - Run all of Ashron in a microVM with the included [kit](#docker-sandboxes)
 - **AGENTS.md** - [AGENTS.md](https://agents.md) supported.
 - **ACP Support** - Run as an [Agent Client Protocol](https://agentclientprotocol.com/) server for JetBrains IDE and Zed integration
 - **Subagents** - Research and self-contained changes run in parallel, each with its own context window; define your own kinds of agents
@@ -129,7 +130,7 @@ tools:
   # deny_commands: [git push, "/^rm .*-rf/"]
   max_output_size: 50000
   command_timeout: 10m
-  sandbox_mode: auto # auto|off
+  sandbox_mode: auto # auto|off|external, see "Sandboxing"
   # snapshots: false  # don't record file changes for /undo
   # formatters: true  # see "Formatters"
   # web_search:       # see "Web Search"
@@ -413,15 +414,17 @@ Formatters run in the sandbox and only on files below the working directory.
 | Default (`sandbox_mode: auto`) | ON | Required (or auto-approve rules only) | Safe day-to-day use |
 | Global Off (`sandbox_mode: off`) | OFF | Required | Debugging sandbox-related failures |
 | Per-command Off (`execute_command.sandbox_mode: off`) | OFF (that command only) | Always required | One-shot unsandboxed command |
+| External (`sandbox_mode: external`) | Provided by you, around all of Ashron | Required (or auto-approve rules only) | Ashron itself runs in a VM or container, such as a [Docker Sandbox](#docker-sandboxes) |
 | YOLO (`--yolo`) | OFF | Not required | Fully trusted local use only |
 
 ### Priority Rules
 
 1. `--yolo` has highest priority:
-   - sandbox is always disabled
+   - the sandbox of the OS is always disabled
    - all tools are auto-approved
-2. If YOLO is off, command-level `execute_command.sandbox_mode` is used when provided.
-3. If command-level mode is omitted, global `tools.sandbox_mode` is used.
+2. `external` comes next. A command cannot change it.
+3. Otherwise, command-level `execute_command.sandbox_mode` is used when provided.
+4. If command-level mode is omitted, global `tools.sandbox_mode` is used.
 
 - `macOS`:
   - Backend: `sandbox-exec`
@@ -442,10 +445,47 @@ Behavior and configuration:
 
 - `tools.sandbox_mode: auto` (default): use OS sandbox (`sandbox-exec` on macOS, `bwrap` on Linux)
 - `tools.sandbox_mode: off`: run commands without sandbox
+- `tools.sandbox_mode: external`: run commands directly, because Ashron as a whole is already isolated. Unlike with `off`, `auto_approve_commands` still applies. Ashron cannot check that there really is a sandbox, so do not use this on your normal system.
+- `--sandbox-mode <mode>` or the environment variable `ASHRON_SANDBOX_MODE` overrides the config file.
 - Per-command override: `execute_command` accepts `sandbox_mode` (`auto` or `off`)
 - If required backend command is missing in `auto` mode, command execution fails with an explicit error.
 - Commands with `sandbox_mode: off` are never auto-approved and always require explicit approval.
 - `--yolo`: disables sandbox and auto-approves all tools for that run (dangerous)
+
+### Docker Sandboxes
+
+The sandbox of the OS only covers commands. [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) isolate all of Ashron, including its file tools and local MCP servers, in a microVM with its own filesystem and a network allowlist. The kit in [`kits/ashron`](kits/ashron) needs `sbx` 0.45 or later ([installation](https://docs.docker.com/sandboxes-cli/install/)) and an Ashron release that knows `sandbox_mode: external` (newer than 2026.1225.0).
+
+```bash
+git clone https://github.com/tokuhirom/ashron.git
+sbx secret set openai   # stays on the host, the sandbox only sees a placeholder
+sbx run --name myproject ./ashron/kits/ashron ~/src/myproject
+
+# Arguments for Ashron go after --
+sbx run --name myproject-yolo ./ashron/kits/ashron ~/src/myproject -- --yolo
+```
+
+- The project directory is shared with the host, so changes to it are real, also those to `.git/hooks`. With `sbx run --clone`, Ashron works on its own clone instead.
+- Tools still ask for approval. `--yolo` turns that off and leaves only the microVM as the limit.
+- Sessions, memory and installed software live in the sandbox and are gone after `sbx rm`.
+- The kit installs the latest release when the sandbox is created. Pin one with `--kit-arg ashron.version=<version>`.
+
+The sandbox does not see your `ashron.yaml`. To use it, mount its directory. Everything in there becomes readable in the sandbox, so refer to keys as `${NAME}` instead of writing them into the file:
+
+```bash
+sbx run --name myproject ./ashron/kits/ashron ~/src/myproject ~/.config/ashron:/home/agent/.config/ashron:ro
+```
+
+Only `api.openai.com` is allowed by the kit. Allow the hosts of other providers yourself:
+
+```bash
+# A hosted provider, with api_key: ${OPENROUTER_API_KEY} in ashron.yaml
+sbx policy allow network openrouter.ai
+sbx secret set-custom --host openrouter.ai --env OPENROUTER_API_KEY
+
+# Ollama on the host, with base_url: http://host.docker.internal:11434/v1
+sbx policy allow network localhost:11434
+```
 
 ### Workspace Filesystem Boundary
 

@@ -213,7 +213,7 @@ func NewSimpleModel(cfg *config.Config, sess *session.Session) (*SimpleModel, er
 		sess = session.New(provName, modelName)
 	}
 
-	initDisplay := buildHeaderLines(cfg.Tools.Yolo)
+	initDisplay := buildHeaderLines(&cfg.Tools)
 
 	commandRegistry := NewCommandRegistry()
 
@@ -1067,8 +1067,8 @@ func (m *SimpleModel) renderApprovalPanel() string {
 			break
 		}
 		summary := summarizeToolForApproval(tc)
-		why := approvalWhy(tc)
-		danger, reason := approvalDanger(tc)
+		why := approvalWhy(&m.config.Tools, tc)
+		danger, reason := approvalDanger(&m.config.Tools, tc)
 		if danger {
 			sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("#FF3333")).Bold(true).Render(fmt.Sprintf("  %d. [DANGER] %s", i+1, summary)))
 			sb.WriteString("\n")
@@ -1167,14 +1167,17 @@ func summarizeToolForApproval(tc api.ToolCall) string {
 	return oneLiner
 }
 
-func approvalWhy(tc api.ToolCall) string {
+func approvalWhy(cfg *config.ToolsConfig, tc api.ToolCall) string {
 	switch tc.Function.Name {
 	case "execute_command":
 		var args tools.ExecuteCommandArgs
 		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err == nil && strings.TrimSpace(args.Command) != "" {
-			mode := strings.ToLower(tools.EffectiveSandboxMode(&config.ToolsConfig{}, args))
-			if mode == "off" {
+			mode := strings.ToLower(tools.EffectiveSandboxMode(cfg, args))
+			switch mode {
+			case config.SandboxOff:
 				return "Runs a shell command without sandbox isolation."
+			case config.SandboxExternal:
+				return "Runs a shell command in the sandbox that Ashron runs in."
 			}
 			return "Runs a shell command in the workspace sandbox."
 		}
@@ -1203,15 +1206,15 @@ func approvalWhy(tc api.ToolCall) string {
 	}
 }
 
-func approvalDanger(tc api.ToolCall) (bool, string) {
+func approvalDanger(cfg *config.ToolsConfig, tc api.ToolCall) (bool, string) {
 	switch tc.Function.Name {
 	case "execute_command":
 		var args tools.ExecuteCommandArgs
 		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
 			return true, "Could not parse command arguments safely."
 		}
-		if strings.EqualFold(tools.EffectiveSandboxMode(&config.ToolsConfig{}, args), "off") {
-			return true, "Command requests sandbox_mode: off."
+		if strings.EqualFold(tools.EffectiveSandboxMode(cfg, args), "off") {
+			return true, "Command runs without a sandbox."
 		}
 		return commandDanger(args.Command)
 	case "write_file":
@@ -1773,12 +1776,12 @@ func (m *SimpleModel) runCustomCommand(cmd customcmd.Command, args []string) tea
 }
 
 func (m *SimpleModel) resetDisplayHeader() {
-	m.displayContent = buildHeaderLines(m.config.Tools.Yolo)
+	m.displayContent = buildHeaderLines(&m.config.Tools)
 	m.clearedAt = 0
 	m.viewportDirty = true
 }
 
-func buildHeaderLines(yolo bool) []string {
+func buildHeaderLines(cfg *config.ToolsConfig) []string {
 	welcomeMsg := lipgloss.NewStyle().
 		Foreground(lipgloss.Color("#7D56F4")).
 		Bold(true).
@@ -1791,11 +1794,15 @@ func buildHeaderLines(yolo bool) []string {
 		Render("Type /help for available commands")
 
 	lines := []string{welcomeMsg, versionMsg, helpMsg}
-	if yolo {
+	if cfg.Yolo {
+		text := "YOLO MODE ENABLED: sandbox disabled and tools auto-approved"
+		if tools.EffectiveSandboxMode(cfg, tools.ExecuteCommandArgs{}) == config.SandboxExternal {
+			text = "YOLO MODE ENABLED: tools auto-approved, only the sandbox around Ashron limits them"
+		}
 		yoloMsg := lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#FF3333")).
 			Bold(true).
-			Render("YOLO MODE ENABLED: sandbox disabled and tools auto-approved")
+			Render(text)
 		lines = append(lines, yoloMsg)
 	}
 	lines = append(lines, "")
