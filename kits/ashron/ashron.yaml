@@ -1,0 +1,33 @@
+# syntax=docker/sandbox-kit:3
+# Kit for Docker Sandboxes (sbx). See "Docker Sandboxes" in the README.
+schemaVersion: "3"
+kind: workload
+displayName: Ashron
+description: TUI-based AI coding assistant for OpenAI-compatible APIs
+args:
+  version:
+    description: Ashron release to install, e.g. 2026.1225.0
+    default: latest
+    pattern: '^(latest|[0-9]+\.[0-9]+\.[0-9]+)$'
+    buildArg: ASHRON_VERSION
+capabilities:
+  - type: com.docker.sandbox/sbx@1
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      runtime:
+        allow:
+          - api.openai.com:443
+  # The key stays on the host: the sandbox only sees a placeholder, which the
+  # proxy replaces in requests to OpenAI. Optional, for other providers.
+  - type: com.docker.sandbox/credential@1
+    optional: true
+    config:
+      service: openai
+      phase: runtime
+      apiKey:
+        name: OPENAI_API_KEY
+        proxyManaged: true
+        inject:
+          - domain: api.openai.com
+            header: Authorization
+            format: "Bearer %s"

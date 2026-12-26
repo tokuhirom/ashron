@@ -155,8 +155,14 @@ func environmentPrompt(cfg *config.ToolsConfig, cwd string) string {
 - Platform: %s/%s
 - Date: %s`, cwd, git, runtime.GOOS, runtime.GOARCH, time.Now().Format("2006-01-02"))
 
-	if tools.EffectiveSandboxMode(cfg, tools.ExecuteCommandArgs{}) == "off" {
+	switch tools.EffectiveSandboxMode(cfg, tools.ExecuteCommandArgs{}) {
+	case config.SandboxOff:
 		return env + "\n- Commands run without a sandbox, with the user's full permissions."
+	case config.SandboxExternal:
+		return env + `
+- You run inside an isolated sandbox, such as a virtual machine, and so do all commands. You may install the software you need there. sandbox_mode has no effect.
+- The working directory is usually shared with the user's machine, so changes to it are real. Other files may be lost with the sandbox.
+- The sandbox may block network access or lack credentials. If that stops you, tell the user which host or credential is needed instead of working around it.`
 	}
 	return env + `
 - Commands run in a sandbox. The working directory, the caches of build tools and /tmp are writable, and everything else is read-only. The network is available. On Linux, /tmp is empty at the start of every command.

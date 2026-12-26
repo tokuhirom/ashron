@@ -44,6 +44,21 @@ func TestPolicyCommandRules(t *testing.T) {
 	}
 }
 
+func TestPolicyExternalSandbox(t *testing.T) {
+	cfg := &config.ToolsConfig{SandboxMode: "external", AutoApproveCommands: []string{"make"}}
+	p := NewPolicy(cfg, t.TempDir())
+	for args, want := range map[string]bool{
+		`{"command":"make"}`:                      true,
+		`{"command":"make","sandbox_mode":"off"}`: true, // makes no difference here
+		`{"command":"rm -rf x"}`:                  false,
+	} {
+		tc := api.ToolCall{Function: api.FunctionCall{Name: "execute_command", Arguments: args}}
+		if got := p.AutoApproved(tc); got != want {
+			t.Errorf("AutoApproved(%s) = %v, want %v", args, got, want)
+		}
+	}
+}
+
 func TestPolicyFilesystemBoundary(t *testing.T) {
 	workspace, outside := t.TempDir(), t.TempDir()
 	if err := os.Symlink(outside, filepath.Join(workspace, "link")); err != nil {
