@@ -20,8 +20,9 @@ RUN set -eu; \
     rm -rf "$dir"; \
     ashron --version
 
-# The microVM is the sandbox, so commands do not need another one inside it.
-ENV ASHRON_SANDBOX_MODE=external IS_SANDBOX=1
+# The microVM is the sandbox: commands do not need another one inside it, and
+# tools do not need approval. "--no-yolo" brings the approvals back.
+ENV ASHRON_SANDBOX_MODE=external ASHRON_YOLO=true IS_SANDBOX=1
 
 USER agent
 WORKDIR /home/agent/workspace

@@ -447,6 +447,7 @@ Behavior and configuration:
 - `tools.sandbox_mode: off`: run commands without sandbox
 - `tools.sandbox_mode: external`: run commands directly, because Ashron as a whole is already isolated. Unlike with `off`, `auto_approve_commands` still applies. Ashron cannot check that there really is a sandbox, so do not use this on your normal system.
 - `--sandbox-mode <mode>` or the environment variable `ASHRON_SANDBOX_MODE` overrides the config file.
+- `ASHRON_YOLO=true` does the same as `--yolo`, and `--no-yolo` overrides it.
 - Per-command override: `execute_command` accepts `sandbox_mode` (`auto` or `off`)
 - If required backend command is missing in `auto` mode, command execution fails with an explicit error.
 - Commands with `sandbox_mode: off` are never auto-approved and always require explicit approval.
@@ -462,11 +463,11 @@ sbx secret set openai   # stays on the host, the sandbox only sees a placeholder
 sbx run --name myproject ./ashron/kits/ashron ~/src/myproject
 
 # Arguments for Ashron go after --
-sbx run --name myproject-yolo ./ashron/kits/ashron ~/src/myproject -- --yolo
+sbx run --name myproject-ask ./ashron/kits/ashron ~/src/myproject -- --no-yolo
 ```
 
 - The project directory is shared with the host, so changes to it are real, also those to `.git/hooks`. With `sbx run --clone`, Ashron works on its own clone instead.
-- Tools still ask for approval. `--yolo` turns that off and leaves only the microVM as the limit.
+- Tools run without approval, as with `--yolo`, because the microVM is the limit. `deny_tools` and `deny_commands` still apply. `--no-yolo` brings the approvals back.
 - Sessions, memory and installed software live in the sandbox and are gone after `sbx rm`.
 - The kit installs the latest release when the sandbox is created. Pin one with `--kit-arg ashron.version=<version>`.
 

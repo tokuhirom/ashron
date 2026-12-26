@@ -43,7 +43,7 @@ var cli struct {
 	BaseURL     string `help:"API base URL (overrides config)" name:"base-url"`
 	Log         string `help:"Path to log file for debugging"`
 	Debug       bool   `help:"Enable debug logging to $XDG_DATA_HOME/ashron/logs"`
-	Yolo        bool   `help:"Disable sandbox and require no tool approvals (dangerous)"`
+	Yolo        bool   `help:"Disable sandbox and require no tool approvals (dangerous)" env:"ASHRON_YOLO" negatable:""`
 	SandboxMode string `help:"How to isolate commands: auto, off, or external if Ashron itself runs in a sandbox (overrides config)" name:"sandbox-mode" env:"ASHRON_SANDBOX_MODE" enum:"auto,off,external," default:""`
 	Resume      string `help:"Resume a previous session by ID" name:"resume"`
 	Continue    bool   `help:"Continue the last session of the current directory" name:"continue" short:"c"`
