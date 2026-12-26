@@ -146,6 +146,22 @@ func NewCommandRegistry() *CommandRegistry {
 					return nil
 				},
 			},
+			"/orchestrate": {
+				Name:        "/orchestrate",
+				Description: "Delegate work to parallel threads on their own branches. Usage: /orchestrate [on|off]",
+				Body: func(cr *CommandRegistry, m *SimpleModel, args []string) tea.Cmd {
+					m.cmdOrchestrate(args)
+					return nil
+				},
+			},
+			"/threads": {
+				Name:        "/threads",
+				Description: "Show the threads of the orchestrator. " + threadsUsage,
+				// Handled before, because it takes free text.
+				Body: func(cr *CommandRegistry, m *SimpleModel, args []string) tea.Cmd {
+					return m.cmdThreads(strings.Join(args, " "))
+				},
+			},
 			"/skills": {
 				Name:        "/skills",
 				Description: "List locally available skills",

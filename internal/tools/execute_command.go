@@ -229,13 +229,15 @@ func buildShellCommand(
 ) (*exec.Cmd, string, error) {
 	sandboxMode := EffectiveSandboxMode(cfg, args)
 
-	absWorkingDir, err := resolveWorkingDir(workingDir)
-	if err != nil {
-		return nil, "", err
-	}
-	workspace, err := os.Getwd()
+	workspace, err := workspaceDir(ctx)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to determine working directory: %w", err)
+	}
+	absWorkingDir := workspace
+	if workingDir != "" {
+		if absWorkingDir, err = filepath.Abs(workingDir); err != nil {
+			return nil, "", fmt.Errorf("failed to resolve working directory: %w", err)
+		}
 	}
 
 	if sandboxMode == "off" {
@@ -275,21 +277,6 @@ func EffectiveSandboxMode(cfg *config.ToolsConfig, args ExecuteCommandArgs) stri
 	default:
 		return mode
 	}
-}
-
-func resolveWorkingDir(workingDir string) (string, error) {
-	if workingDir == "" {
-		wd, err := os.Getwd()
-		if err != nil {
-			return "", fmt.Errorf("failed to determine working directory: %w", err)
-		}
-		return wd, nil
-	}
-	absWorkingDir, err := filepath.Abs(workingDir)
-	if err != nil {
-		return "", fmt.Errorf("failed to resolve working directory: %w", err)
-	}
-	return absWorkingDir, nil
 }
 
 func buildDarwinSandboxCommand(ctx context.Context, command, workspace, absWorkingDir string) (*exec.Cmd, string, error) {

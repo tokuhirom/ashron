@@ -364,7 +364,7 @@ func (s *Server) newSession(id, cwd string, servers []MCPServer) *session {
 	}
 	sess.agent.EnableSubagents(agent.SubagentConfig{
 		Config: s.cfg,
-		Approve: func(ctx context.Context, _ string, tc api.ToolCall) (bool, error) {
+		Approve: func(ctx context.Context, _ string, _ *agent.Policy, tc api.ToolCall) (bool, error) {
 			return s.requestPermission(ctx, sess, tc)
 		},
 	})

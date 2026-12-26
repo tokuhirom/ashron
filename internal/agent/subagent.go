@@ -26,10 +26,10 @@ var subagentExcluded = map[string]bool{
 type SubagentConfig struct {
 	// Config provides the models that agent definitions may name.
 	Config *config.Config
-	// Approve asks the user about a call of a subagent that is not approved
-	// automatically. It is called from the goroutine of the subagent. Without
-	// it such calls are rejected.
-	Approve func(ctx context.Context, id string, tc api.ToolCall) (bool, error)
+	// Approve asks the user about a call of a subagent or thread that its policy
+	// does not approve automatically. It is called from the goroutine of the
+	// subagent. Without it such calls are rejected.
+	Approve func(ctx context.Context, id string, policy *Policy, tc api.ToolCall) (bool, error)
 }
 
 // EnableSubagents lets the agent run subagents. They share its tools and
@@ -43,19 +43,34 @@ func (a *Agent) EnableSubagents(cfg SubagentConfig) {
 }
 
 func (a *Agent) runSubagent(ctx context.Context, task subagent.Task) ([]api.Message, error) {
+	sub, err := a.derive(task.Agent)
+	if err != nil {
+		return task.Messages, err
+	}
+	sub.MaxTurns = subagentMaxTurns
+
+	messages := task.Messages
+	if len(messages) == 0 || messages[0].Role != "system" {
+		messages = append([]api.Message{api.NewSystemMessage(subagentSystemPrompt(&a.subagentCfg.Config.Tools, task.Agent))}, messages...)
+	}
+	return sub.Run(ctx, messages, sub.backgroundEvents(task.ID, task.OnText))
+}
+
+// derive returns an agent of the given kind that works on its own, beside a.
+func (a *Agent) derive(def subagent.Definition) (*Agent, error) {
 	sub := *a
 	sub.Subagents = nil
+	sub.Threads = nil
 	sub.Scratchpad = nil
 	sub.CanAsk = false
-	sub.MaxTurns = subagentMaxTurns
 	sub.ToolFilter = func(name string) bool {
-		return !subagentExcluded[name] && (task.Agent.Edit || !IsEditTool(name)) && task.Agent.AllowsTool(name)
+		return !subagentExcluded[name] && (def.Edit || !IsEditTool(name)) && def.AllowsTool(name)
 	}
 	cfg := a.subagentCfg.Config
-	if task.Agent.Model != "" {
-		_, provider, model, err := cfg.FindModel(task.Agent.Model)
+	if def.Model != "" {
+		_, provider, model, err := cfg.FindModel(def.Model)
 		if err != nil {
-			return task.Messages, fmt.Errorf("agent %s: %w", task.Agent.Name, err)
+			return nil, fmt.Errorf("agent %s: %w", def.Name, err)
 		}
 		ctxCfg := &cfg.DefaultContext
 		if model.Context != nil {
@@ -66,21 +81,21 @@ func (a *Agent) runSubagent(ctx context.Context, task subagent.Task) ([]api.Mess
 	} else {
 		sub.Context = a.Context.Clone()
 	}
+	return &sub, nil
+}
 
-	messages := task.Messages
-	if len(messages) == 0 || messages[0].Role != "system" {
-		messages = append([]api.Message{api.NewSystemMessage(subagentSystemPrompt(&cfg.Tools, task.Agent))}, messages...)
-	}
+// backgroundEvents logs what the agent does and passes its requests on.
+func (a *Agent) backgroundEvents(id string, onText func(string)) Events {
 	events := Events{
-		Text: task.OnText,
+		Text: onText,
 		ToolStart: func(tc api.ToolCall) {
-			task.OnText(fmt.Sprintf("\n[%s %s]\n", tc.Function.Name, tc.Function.Arguments))
+			onText(fmt.Sprintf("\n[%s %s]\n", tc.Function.Name, tc.Function.Arguments))
 		},
 	}
 	if approve := a.subagentCfg.Approve; approve != nil {
-		events.Approve = func(ctx context.Context, tc api.ToolCall) (bool, error) { return approve(ctx, task.ID, tc) }
+		events.Approve = func(ctx context.Context, tc api.ToolCall) (bool, error) { return approve(ctx, id, a.Policy, tc) }
 	}
-	return sub.Run(ctx, messages, events)
+	return events
 }
 
 // SubagentReminder returns a message for the model when it is about to finish

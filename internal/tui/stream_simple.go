@@ -81,6 +81,7 @@ func (l *liveState) snapshot() (text, status string) {
 func (m *SimpleModel) SendMessage(input string) tea.Cmd {
 	slog.Info("User sending message", slog.Int("length", len(input)))
 
+	m.addThreadNews(false)
 	m.addPrompt(input)
 	return m.requestTurn()
 }
@@ -194,7 +195,8 @@ func (m *SimpleModel) handleTurnDone(msg turnDoneMsg) tea.Cmd {
 		return m.executeNextTool()
 	}
 
-	if m.deliverQueued() {
+	news := m.addThreadNews(true)
+	if m.deliverQueued() || news {
 		return m.requestTurn()
 	}
 	if reminder, ok := m.agent.SubagentReminder(); ok {
@@ -230,6 +232,15 @@ func (m *SimpleModel) showToolCall(tc api.ToolCall) {
 	}
 	if diff := tools.PreviewEdit(tc); diff != "" {
 		m.AddDisplayContent(renderDiff(diff)...)
+	}
+	if tc.Function.Name == tools.MergeThreadTool {
+		preview, err := m.mergePreview(tc)
+		if err != nil {
+			preview = []string{"    " + err.Error()}
+		}
+		for _, line := range preview {
+			m.AddDisplayContent(dim.Render(sanitizeForDisplay(line)))
+		}
 	}
 }
 
@@ -292,6 +303,7 @@ func (m *SimpleModel) continueTools() tea.Cmd {
 	if len(m.pendingToolCalls) > 0 {
 		return m.executeNextTool()
 	}
+	m.addThreadNews(false)
 	m.deliverQueued()
 	return m.requestTurn()
 }
@@ -591,6 +603,26 @@ func toolCallSummaryLines(tc api.ToolCall) []string {
 	}
 	if tc.Function.Name == "list_subagents" {
 		return append(lines, "  └ List subagents")
+	}
+	if tools.IsThreadTool(tc.Function.Name) {
+		lines[0] = "• Threads"
+		if tc.Function.Name == "start_thread" {
+			var args tools.StartThreadArgs
+			if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+				return append(lines, "  └ Start thread")
+			}
+			return append(lines, "  └ Start thread: "+oneLine(args.Title), "    "+truncateForApproval(oneLine(args.Prompt)))
+		}
+		label := "  └ " + strings.ToUpper(tc.Function.Name[:1]) + strings.ReplaceAll(tc.Function.Name[1:], "_", " ")
+		args, err := tools.ParseThreadArgs(tc.Function.Arguments)
+		if err != nil || args.ID == "" {
+			return append(lines, label)
+		}
+		label += ": " + args.ID
+		if args.Message != "" {
+			return append(lines, label, "    "+truncateForApproval(oneLine(args.Message)))
+		}
+		return append(lines, label)
 	}
 	if tc.Function.Name == "memory_write" {
 		var args struct {

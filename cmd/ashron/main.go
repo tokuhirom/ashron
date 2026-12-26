@@ -57,6 +57,8 @@ var cli struct {
 	MCPLogin  string `help:"Log in to a remote MCP server of the config file with the browser, and exit" name:"mcp-login" placeholder:"SERVER"`
 	MCPLogout string `help:"Forget the login to an MCP server, and exit" name:"mcp-logout" placeholder:"SERVER"`
 
+	Orchestrate bool `help:"Start as an orchestrator that delegates work to parallel threads, each on its own Git branch" name:"orchestrate"`
+
 	Acp bool `help:"Run as an ACP (Agent Client Protocol) server over stdin/stdout" name:"acp"`
 
 	Version kong.VersionFlag `help:"Show version and exit"`
@@ -202,6 +204,12 @@ func main() {
 	tuiModel, err := tui.NewSimpleModel(cfg, sess)
 	if err != nil {
 		log.Fatalf("Failed to create application: %v", err)
+	}
+
+	if cli.Orchestrate {
+		if err := tuiModel.Orchestrate(true); err != nil {
+			log.Fatalf("Failed to start the orchestrator: %v", err)
+		}
 	}
 
 	p := tea.NewProgram(tuiModel)

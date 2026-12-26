@@ -20,7 +20,7 @@ type ToolInfo struct {
 
 // GetAllTools contains the metadata for all available tools
 func GetAllTools() []ToolInfo {
-	return []ToolInfo{
+	return append([]ToolInfo{
 		{
 			Name:        "get_tool_result",
 			Description: "Retrieve the full output of a previous tool call by its ID. Tool results from earlier turns are stored by ID to save tokens; use this when you need the complete content.",
@@ -548,7 +548,7 @@ func GetAllTools() []ToolInfo {
 			},
 			callback: GetDiagnostics,
 		},
-	}
+	}, threadToolInfos()...)
 }
 
 func GetBuiltinTools() []api.Tool {

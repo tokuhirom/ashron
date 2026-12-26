@@ -16,15 +16,17 @@ import (
 
 // subagentApprovalMsg is a tool call of a subagent that waits for the user.
 type subagentApprovalMsg struct {
-	ctx   context.Context // of the subagent
-	id    string
-	call  api.ToolCall
-	reply chan bool // buffered, so that answering never blocks
+	ctx context.Context // of the subagent
+	id  string
+	// policy is the one the call is subject to.
+	policy *agent.Policy
+	call   api.ToolCall
+	reply  chan bool // buffered, so that answering never blocks
 }
 
 // approveForSubagent asks the user. It runs on the goroutine of the subagent.
-func (m *SimpleModel) approveForSubagent(ctx context.Context, id string, tc api.ToolCall) (bool, error) {
-	req := subagentApprovalMsg{ctx: ctx, id: id, call: tc, reply: make(chan bool, 1)}
+func (m *SimpleModel) approveForSubagent(ctx context.Context, id string, policy *agent.Policy, tc api.ToolCall) (bool, error) {
+	req := subagentApprovalMsg{ctx: ctx, id: id, policy: policy, call: tc, reply: make(chan bool, 1)}
 	select {
 	case m.subagentRequests <- req:
 	case <-ctx.Done():
@@ -44,7 +46,7 @@ func (m *SimpleModel) nextSubagentRequest() tea.Cmd {
 }
 
 func (m *SimpleModel) addSubagentApproval(req subagentApprovalMsg) {
-	if !m.callNeedsApproval(req.call) { // allowed in the meantime
+	if !needsApproval(req.policy, req.call) { // allowed in the meantime
 		req.reply <- true
 		return
 	}
@@ -70,7 +72,7 @@ func (m *SimpleModel) handleSubagentApprovalKey(key rune) bool {
 	switch key {
 	case 'y':
 	case 's':
-		m.allowForSession(req.call)
+		m.allowForSession(req.policy, req.call)
 	case 'r':
 		verdict, color = "✗ Rejected for ", "#FF3333"
 	default:
@@ -83,7 +85,7 @@ func (m *SimpleModel) handleSubagentApprovalKey(key rune) bool {
 
 	if key == 's' { // the grant may cover others as well
 		m.subagentApprovals = slices.DeleteFunc(m.subagentApprovals, func(r subagentApprovalMsg) bool {
-			if m.callNeedsApproval(r.call) {
+			if needsApproval(r.policy, r.call) {
 				return false
 			}
 			r.reply <- true
@@ -117,7 +119,7 @@ func (m *SimpleModel) renderSubagents() string {
 	if danger, reason := approvalDanger(req.call); danger {
 		title = lipgloss.NewStyle().Foreground(lipgloss.Color("#FF3333")).Bold(true).Render("[DANGER] "+title) + "\n" + reason
 	}
-	if access, outside, err := m.policy.ExternalAccess(req.call); err == nil && outside {
+	if access, outside, err := req.policy.ExternalAccess(req.call); err == nil && outside {
 		title += fmt.Sprintf("\nexternal fs access: %s %s", access.Kind, access.Path)
 	}
 	b.WriteString(lipgloss.NewStyle().
@@ -159,12 +161,12 @@ func (m *SimpleModel) showAgents() {
 }
 
 // allowForSession remembers the approval of one call and says what it covers.
-func (m *SimpleModel) allowForSession(tc api.ToolCall) {
+func (m *SimpleModel) allowForSession(policy *agent.Policy, tc api.ToolCall) {
 	style := lipgloss.NewStyle().Foreground(lipgloss.Color("#04B575"))
-	if grant := m.policy.AllowForSession(tc); grant != "" {
+	if grant := policy.AllowForSession(tc); grant != "" {
 		m.AddDisplayContent(style.Render("✓ Allowed for this session: " + sanitizeForDisplay(grant)))
-	} else if agent.IsEditTool(tc.Function.Name) && m.policy.Mode() == agent.ModeDefault {
-		m.policy.SetMode(agent.ModeAutoEdit)
+	} else if agent.IsEditTool(tc.Function.Name) && policy.Mode() == agent.ModeDefault {
+		policy.SetMode(agent.ModeAutoEdit)
 		m.AddDisplayContent(style.Render("✓ Edits in the workspace are now accepted (Shift+Tab to change)"))
 	}
 }

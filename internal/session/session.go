@@ -21,6 +21,8 @@ type Session struct {
 	Provider   string        `json:"provider"`
 	Model      string        `json:"model"`
 	Messages   []api.Message `json:"messages"`
+	// Orchestrator is set if the agent delegates to threads.
+	Orchestrator bool `json:"orchestrator,omitempty"`
 	// Turns are the prompts that can still be undone, oldest first.
 	Turns []Turn `json:"turns,omitempty"`
 }
