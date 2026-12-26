@@ -21,7 +21,7 @@ Ashron is a TUI-based AI coding assistant for developers. It provides an interac
 - **Session Management** - Continue the last session, pick one from a list, or manage them in the app
 - **Memory** - The model can keep notes for later sessions, per project or for all of them
 - **Safety First** - Tool approval system with danger hints and detail toggle
-- **Docker Sandboxes** - Run all of Ashron in a microVM with the included [kit](#docker-sandboxes)
+- **Docker Sandboxes** - Run all of Ashron in a microVM with a ready-made [kit](#docker-sandboxes)
 - **AGENTS.md** - [AGENTS.md](https://agents.md) supported.
 - **ACP Support** - Run as an [Agent Client Protocol](https://agentclientprotocol.com/) server for JetBrains IDE and Zed integration
 - **Subagents** - Research and self-contained changes run in parallel, each with its own context window; define your own kinds of agents
@@ -455,26 +455,38 @@ Behavior and configuration:
 
 ### Docker Sandboxes
 
-The sandbox of the OS only covers commands. [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) isolate all of Ashron, including its file tools and local MCP servers, in a microVM with its own filesystem and a network allowlist. The kit in [`kits/ashron`](kits/ashron) needs `sbx` 0.45 or later ([installation](https://docs.docker.com/sandboxes-cli/install/)) and an Ashron release that knows `sandbox_mode: external` (newer than 2026.1225.0).
+The sandbox of the OS only covers commands. [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) isolate all of Ashron, including its file tools and local MCP servers, in a microVM with its own filesystem and a network allowlist. Every release after 2026.1225.0 publishes a kit for them. You only need `sbx` 0.45 or later ([installation](https://docs.docker.com/sandboxes-cli/install/)), not a copy of this repository.
+
+Once per machine:
 
 ```bash
-git clone https://github.com/tokuhirom/ashron.git
-sbx secret set openai   # stays on the host, the sandbox only sees a placeholder
-sbx run --name myproject ./ashron/kits/ashron ~/src/myproject
+# sbx only allows kits from Docker Hub by default. This replaces the whole list,
+# so add the other sources that you use.
+sbx settings set kit.allowedSources '["docker.io/","ghcr.io/tokuhirom/"]'
+
+# The key stays on the host, the sandbox only sees a placeholder.
+sbx secret set openai
+```
+
+Then, for each project:
+
+```bash
+sbx run --name myproject ghcr.io/tokuhirom/ashron-kit:latest ~/src/myproject
 
 # Arguments for Ashron go after --
-sbx run --name myproject-ask ./ashron/kits/ashron ~/src/myproject -- --no-yolo
+sbx run --name myproject-ask ghcr.io/tokuhirom/ashron-kit:latest ~/src/myproject -- --no-yolo
 ```
 
 - The project directory is shared with the host, so changes to it are real, also those to `.git/hooks`. With `sbx run --clone`, Ashron works on its own clone instead.
 - Tools run without approval, as with `--yolo`, because the microVM is the limit. `deny_tools` and `deny_commands` still apply. `--no-yolo` brings the approvals back.
 - Sessions, memory and installed software live in the sandbox and are gone after `sbx rm`.
-- The kit installs the latest release when the sandbox is created. Pin one with `--kit-arg ashron.version=<version>`.
+- A sandbox keeps the version of Ashron that it was created with. Use the tag of a release, such as `ashron-kit:<version>`, instead of `latest` to choose one.
+- To change the kit itself, edit [`kits/ashron`](kits/ashron) in a clone of this repository and pass that directory instead of the image.
 
 The sandbox does not see your `ashron.yaml`. To use it, mount its directory. Everything in there becomes readable in the sandbox, so refer to keys as `${NAME}` instead of writing them into the file:
 
 ```bash
-sbx run --name myproject ./ashron/kits/ashron ~/src/myproject ~/.config/ashron:/home/agent/.config/ashron:ro
+sbx run --name myproject ghcr.io/tokuhirom/ashron-kit:latest ~/src/myproject ~/.config/ashron:/home/agent/.config/ashron:ro
 ```
 
 Only `api.openai.com` is allowed by the kit. Allow the hosts of other providers yourself:

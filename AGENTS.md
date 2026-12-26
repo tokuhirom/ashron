@@ -64,4 +64,4 @@ go test ./internal/api/ -run TestIntegration -v -timeout 10m
 - `internal/thread/` — Threads of the orchestrator: storage, Git worktrees, merging. How they run is in `internal/agent/thread.go`; their tools get absolute paths from `tools.ResolvePaths`, so a new tool with a path or a working directory must be added there
 - `internal/snapshot/` — File snapshots for `/undo`. `Agent.RunTool` records every tool that `mayChangeFiles`; a new kind of tool that changes files must be added there
 - `internal/mcp/` — MCP client (official Go SDK); its tools are named `mcp__<server>__<tool>`
-- `kits/ashron/` — Kit for Docker Sandboxes (spec v3). Check a change with `docker buildx build -f kits/ashron/ashron.yaml kits/ashron`; it installs a released Ashron, not the working tree
+- `kits/ashron/` — Kit for Docker Sandboxes (spec v3). Check a change with `docker buildx build -f kits/ashron/ashron.yaml kits/ashron`; it installs a released Ashron, not the working tree. `release.yml` publishes it as `ghcr.io/tokuhirom/ashron-kit`

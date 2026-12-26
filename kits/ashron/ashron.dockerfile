@@ -1,7 +1,8 @@
-FROM docker/sandbox-templates:shell
-
-USER root
+# Only downloads, so it runs on the build machine also for other platforms.
+FROM --platform=$BUILDPLATFORM docker/sandbox-templates:shell AS download
 ARG ASHRON_VERSION=latest
+ARG TARGETARCH
+WORKDIR /tmp/ashron
 RUN set -eu; \
     repo=https://github.com/tokuhirom/ashron/releases; \
     version="$ASHRON_VERSION"; \
@@ -9,16 +10,16 @@ RUN set -eu; \
         version="$(curl -fsSL -o /dev/null -w '%{url_effective}' "$repo/latest")"; \
         version="${version##*/v}"; \
     fi; \
-    archive="ashron_${version}_linux_$(dpkg --print-architecture).tar.gz"; \
-    dir="$(mktemp -d)"; \
-    cd "$dir"; \
+    archive="ashron_${version}_linux_${TARGETARCH}.tar.gz"; \
     curl -fsSLO "$repo/download/v$version/$archive"; \
     curl -fsSLO "$repo/download/v$version/ashron_${version}_checksums.txt"; \
     sha256sum --check --strict --ignore-missing "ashron_${version}_checksums.txt"; \
-    tar -xzf "$archive" -C /usr/local/bin ashron; \
-    cd /; \
-    rm -rf "$dir"; \
-    ashron --version
+    tar -xzf "$archive" ashron
+
+FROM docker/sandbox-templates:shell
+# Links the published image to the repository.
+LABEL org.opencontainers.image.source=https://github.com/tokuhirom/ashron
+COPY --from=download --chown=root:root /tmp/ashron/ashron /usr/local/bin/ashron
 
 # The microVM is the sandbox: commands do not need another one inside it, and
 # tools do not need approval. "--no-yolo" brings the approvals back.
