@@ -2,9 +2,9 @@
 
 ## P0: まず体験を成立させる（Claude/Codex級に近づくための必須）
 
-- [x] セッション選択UIを起動時に提供する
+- [x] セッション選択UIを提供する
   - 最近のセッション一覧（日時/作業ディレクトリ/モデル）を表示
-  - `--resume <id>` なしで再開できるようにする
+  - `--resume <id>` なしで再開できるようにする（`--pick` で一覧から選択、`--continue` で直前のセッション）
   - セッション保存先: `$XDG_DATA_HOME/ashron/sessions/`
 
 - [x] 差分ベース編集フローを追加する
@@ -27,7 +27,7 @@
   - `/status`（モデル/承認設定/サンドボックス/作業ディレクトリ）
   - `/sessions`（一覧・再開・削除）
   - `/tools`（利用可能ツールと承認状態）
-  - その他: `/help`, `/clear`, `/new`, `/compact`, `/commit`, `/init`, `/quit`, `/exit`, `/config`, `/skills`, `/commands`, `/model`
+  - その他: `/help`, `/clear`, `/new`, `/compact`, `/commit`, `/init`, `/quit`, `/exit`, `/config`, `/skills`, `/commands`, `/model`, `/undo`, `/redo`, `/editor`, `/mcp`, `/agents`, `/orchestrate`, `/threads`
 
 - [ ] 入力体験の改善
   - 履歴検索（`Ctrl+R` 相当）
@@ -67,12 +67,23 @@
 
 - [x] MCP クライアント統合
   - 外部MCPサーバーのツールをそのままモデルに提供（stdio / Streamable HTTP）
-  - [ ] OAuth ログイン
+  - [x] OAuth ログイン（`/mcp login`、`--mcp-login`）
 
-- [x] 非対話モード（`ashron -p`）
+- [x] 非対話モード（`ashron -p`、`--file`、`--json`）
+
+- [x] 取り消しとやり直し（`/undo`、`/redo`）
+
+- [x] 画像入力（`@shot.png`、`read_file`、MCPツールの結果）
+
+- [x] Web検索（Exa / Tavily / Brave / SearXNG）と編集後の自動フォーマット
+
+- [x] オーケストレータ（`/orchestrate`、`/threads`）
+  - Git worktree とブランチを分けたスレッドに並列で作業を任せ、承認後にマージ
+  - [ ] TUI を閉じてもスレッドが動き続けるようにする
+  - [ ] `-p` と ACP での利用
 
 - [x] サブエージェントシステム
-  - `spawn_subagent` / `wait_subagent` / `list_subagents` / `get_subagent_log` / `close_subagent`
+  - `spawn_subagent` / `send_subagent_input` / `wait_subagent` / `list_subagents` / `get_subagent_log` / `close_subagent`
   - TUI上でサブエージェント進捗表示
   - ファイルを編集できる `worker`、承認の中継、`.ashron/agents/*.md` による独自定義とモデル指定
 
