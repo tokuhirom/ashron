@@ -13,56 +13,63 @@ import (
 	"github.com/tokuhirom/ashron/internal/project"
 )
 
-// ReadAgentsMD returns the user's own instructions followed by those of the
-// project, from the general to the specific.
-func ReadAgentsMD() string {
-	var parts []string
-	if global := read(filepath.Join(project.ConfigDir(), "AGENTS.md")); global != "" {
-		parts = append(parts, global)
+// File is a file with instructions.
+type File struct {
+	Path string
+	Text string
+}
+
+// ReadAll returns the user's own instructions followed by those of the project,
+// from the general to the specific.
+func ReadAll() []File {
+	var files []File
+	if f, ok := read(filepath.Join(project.ConfigDir(), "AGENTS.md")); ok {
+		files = append(files, f)
 	}
-	if project := ReadProject(); project != "" {
-		parts = append(parts, project)
-	}
-	return strings.Join(parts, "\n\n")
+	return append(files, ReadProject()...)
 }
 
 // ReadProject returns the instructions of the project: every AGENTS.md from the
 // root of the repository down to the working directory. Where there is none,
 // CLAUDE.md is used.
-func ReadProject() string {
+func ReadProject() []File {
 	dirs := project.Dirs()
-	var parts []string
+	var files []File
 	for _, dir := range slices.Backward(dirs) {
-		if text := readDir(dir); text != "" {
-			parts = append(parts, text)
+		if f, ok := ReadDir(dir); ok {
+			files = append(files, f)
 		}
 	}
-	if len(parts) > 0 || len(dirs) == 0 {
-		return strings.Join(parts, "\n\n")
+	if len(files) > 0 || len(dirs) == 0 {
+		return files
 	}
 	// A directory that holds several repositories can have a common file.
 	for dir := filepath.Dir(dirs[len(dirs)-1]); ; dir = filepath.Dir(dir) {
-		if text := read(filepath.Join(dir, "AGENTS.md")); text != "" || dir == filepath.Dir(dir) {
-			return text
+		if f, ok := read(filepath.Join(dir, "AGENTS.md")); ok {
+			return []File{f}
+		}
+		if dir == filepath.Dir(dir) {
+			return nil
 		}
 	}
 }
 
-func readDir(dir string) string {
-	if text := read(filepath.Join(dir, "AGENTS.md")); text != "" {
-		return text
+// ReadDir returns the instructions in a single directory, if it has any.
+func ReadDir(dir string) (File, bool) {
+	if f, ok := read(filepath.Join(dir, "AGENTS.md")); ok {
+		return f, true
 	}
 	return read(filepath.Join(dir, "CLAUDE.md"))
 }
 
-func read(path string) string {
+func read(path string) (File, bool) {
 	content, err := os.ReadFile(path)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
 			slog.Error("Failed to read instructions", slog.String("path", path), slog.Any("error", err))
 		}
-		return ""
+		return File{}, false
 	}
-	slog.Info("Found instructions", slog.String("path", path))
-	return strings.TrimSpace(string(content))
+	text := strings.TrimSpace(string(content))
+	return File{Path: path, Text: text}, text != ""
 }

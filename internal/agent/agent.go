@@ -52,6 +52,9 @@ type Agent struct {
 	// CanAsk is set by front ends that answer ask_user calls themselves.
 	CanAsk bool
 
+	// NoInstructions is set for agents that do not get the AGENTS.md files.
+	NoInstructions bool
+
 	// MaxTurns ends Run after this many model requests. 0 means no limit.
 	MaxTurns int
 	// ToolFilter restricts the available tools if set.
@@ -139,7 +142,7 @@ func (a *Agent) Turn(ctx context.Context, messages []api.Message, ev Events) ([]
 	ev.status("Preparing tools") // the first call waits for the MCP servers
 	defs := a.Tools(ctx)
 	a.Context.SetTools(defs)
-	messages, err := a.fitContext(ctx, slices.Clone(messages), ev)
+	messages, err := a.fitContext(ctx, a.addInstructions(ctx, slices.Clone(messages)), ev)
 	if err != nil {
 		return messages, nil, err
 	}
@@ -238,7 +241,7 @@ func (a *Agent) Compact(ctx context.Context, messages []api.Message) ([]api.Mess
 	if a.Scratchpad != nil {
 		notes = a.Scratchpad.Snapshot()
 	}
-	return a.Context.BuildCompacted(summary, pruned, notes), nil
+	return a.addInstructions(ctx, a.Context.BuildCompacted(summary, pruned, notes)), nil
 }
 
 // RunTool executes an approved tool call and returns the result along with the
@@ -279,8 +282,11 @@ func RejectTool(tc api.ToolCall) (api.ToolResult, api.Message) {
 	return rejected(tc, "the user rejected this tool call. Don't retry it or work around it")
 }
 
+// notExecuted starts the result of every tool call that did not run.
+const notExecuted = "Not executed: "
+
 func rejected(tc api.ToolCall, reason string) (api.ToolResult, api.Message) {
-	out := "Not executed: " + reason
+	out := notExecuted + reason
 	return api.ToolResult{ToolCallID: tc.ID, Output: out, Error: errors.New(reason)}, api.NewToolMessage(tc.ID, out)
 }
 

@@ -112,7 +112,7 @@ func NewCommandRegistry() *CommandRegistry {
 			},
 			"/status": {
 				Name:        "/status",
-				Description: "Show runtime status (model, approvals, sandbox, cwd)",
+				Description: "Show runtime status (model, approvals, sandbox, cwd, loaded AGENTS.md files)",
 				Body: func(cr *CommandRegistry, m *SimpleModel, args []string) tea.Cmd {
 					return m.RenderStatus()
 				},
