@@ -173,7 +173,7 @@ Each part of a command such as `git add . && make` has to match `auto_approve_co
 - `/agents` - List the kinds of subagents and those of this session
 - `/orchestrate [on|off]` - Delegate work to parallel threads (see [Orchestrator](#orchestrator))
 - `/threads [show <id>|diff <id>|send <id> <message>|stop <id>|close <id>]` - Show the threads, talk to one directly, stop or remove it. Also works while Ashron is busy
-- `/skills` - List locally available skills (see [Skills](#skills))
+- `/skills` - List locally available skills, and the ignored ones with the reason (see [Skills](#skills))
 - `/commands` - List discovered custom slash commands
 - `/model [name]` - Show available models or switch to a different model
 - `/commit` - Generate and commit a git commit message
@@ -331,7 +331,7 @@ Ashron can discover local skills from:
 - `$XDG_CONFIG_HOME/ashron/skills` (default: `~/.config/ashron/skills`)
 - `~/.agents/skills` and `~/.claude/skills`
 
-If several define the same name, the first one is used.
+If several define the same name, the first one is used. A skill can also be a symbolic link to a directory elsewhere.
 
 Each skill must be placed in its own directory and include `SKILL.md` with YAML frontmatter:
 
@@ -342,7 +342,7 @@ description: Short plain-text description of when this skill should be used.
 ---
 ```
 
-`name` must be lowercase kebab-case (`[a-z0-9-]`, max 64 chars). Invalid skills are ignored.
+`name` must be lowercase kebab-case (`[a-z0-9-]`, max 64 chars) and must not contain `claude` or `anthropic`. `description` is required, has at most 1024 characters and must not contain both `<` and `>`. Invalid skills are ignored; `/skills` shows why.
 
 At startup, discovered skill `name`/`description` metadata is injected into the system prompt.
 
