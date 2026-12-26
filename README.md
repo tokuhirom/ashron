@@ -193,11 +193,11 @@ Each part of a command such as `git add . && make` has to match `auto_approve_co
 - `Ctrl+Y` / `Ctrl+S` / `Ctrl+R` - Approve once / allow for this session / reject a tool call of a subagent or thread
 - `Tab` / `Up` / `Down` - Navigate the completion of commands, models and `@` paths
 
+In `Plan` mode, assistant responses are automatically saved under `~/.local/share/ashron/plans/` (or `$XDG_DATA_HOME/ashron/plans`).
+
 ### Shell Commands
 
 Start the input with `!` to run a shell command yourself, e.g. `!git status`. It runs at once, without sandbox or approval. The model sees the command and its output with your next message.
-
-In `Plan` mode, assistant responses are automatically saved under `~/.local/share/ashron/plans/` (or `$XDG_DATA_HOME/ashron/plans`).
 
 ### Undo and Redo
 
