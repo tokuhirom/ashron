@@ -188,7 +188,7 @@ Each part of a command such as `git add . && make` has to match `auto_approve_co
 - `Esc` - Stop the current request or command / reject pending tool calls / close command completion
 - `Ctrl+C` - Cancel all running operations (API, subagents and threads) or exit
 - `Ctrl+P` / `Ctrl+N`, `PgUp` / `PgDn` - Scroll
-- `Ctrl+L` - Scroll to the end
+- `Ctrl+L` - Clear the screen. The conversation is kept, scroll up to read it
 - `y` / `s` / `n` / `d` - Approve once / approve and remember for this session / reject / toggle details for pending tool calls
 - `Ctrl+Y` / `Ctrl+S` / `Ctrl+R` - Approve once / allow for this session / reject a tool call of a subagent or thread
 - `Tab` / `Up` / `Down` - Navigate the completion of commands, models and `@` paths

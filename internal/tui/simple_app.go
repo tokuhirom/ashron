@@ -91,6 +91,10 @@ type SimpleModel struct {
 	// Display content - stores all conversation output
 	displayContent []string
 
+	// clearedAt is the length of displayContent when the screen was cleared with
+	// Ctrl+L. What came before is only reachable by scrolling up.
+	clearedAt int
+
 	// Token usage tracking
 	currentUsage            *api.Usage
 	sessionPromptTokens     int
@@ -130,6 +134,9 @@ type SimpleModel struct {
 
 	// viewportDirty tracks whether displayContent has changed since the last SetContent call.
 	viewportDirty bool
+
+	// shownHeight is the viewport height at the last SetContent call.
+	shownHeight int
 
 	// shownLive is the streamed text included in the last SetContent call.
 	shownLive string
@@ -509,8 +516,7 @@ func (m *SimpleModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				return m, nil
 			case 'l':
-				m.viewport.GotoBottom()
-				m.statusMsg = "Screen cleared"
+				m.clearScreen()
 				return m, nil
 			case 'j':
 				m.textarea.InsertString("\n")
@@ -1367,10 +1373,13 @@ func lastAnnouncedMode(messages []api.Message) agent.Mode {
 
 // updateViewportContent updates the viewport with current display content.
 // It only calls SetContent when the content has changed (viewportDirty),
-// to avoid resetting the scroll position on every render.
+// to avoid resetting the scroll position on every render. After Ctrl+L the space
+// below the content is filled, so that the end of it is an empty screen at first.
 func (m *SimpleModel) updateViewportContent() {
 	live, _ := m.live.snapshot()
-	if !m.viewportDirty && live == m.shownLive {
+	height := m.viewport.Height()
+	resized := m.clearedAt > 0 && height != m.shownHeight
+	if !m.viewportDirty && live == m.shownLive && !resized {
 		return
 	}
 	follow := m.viewport.AtBottom()
@@ -1378,12 +1387,26 @@ func (m *SimpleModel) updateViewportContent() {
 	if live != "" {
 		content += "\n" + lipgloss.NewStyle().Width(max(m.width-2, 20)).Render(sanitizeForDisplay(live))
 	}
-	m.shownLive = live
+	if m.clearedAt > 0 {
+		before := strings.Join(m.displayContent[:m.clearedAt], "\n")
+		visible := strings.Count(content, "\n") - strings.Count(before, "\n")
+		content += strings.Repeat("\n", max(height-visible, 0))
+	}
+	m.shownLive, m.shownHeight = live, height
 	if follow {
 		defer m.viewport.GotoBottom()
 	}
 	m.viewport.SetContent(content)
 	m.viewportDirty = false
+}
+
+// clearScreen empties the visible part of the conversation, like Ctrl+L in a
+// shell. Everything stays in the conversation and can be read by scrolling up.
+func (m *SimpleModel) clearScreen() {
+	m.clearedAt = len(m.displayContent)
+	m.viewportDirty = true
+	m.updateViewportContent()
+	m.viewport.GotoBottom()
 }
 
 // handleCommand processes slash commands
@@ -1751,6 +1774,7 @@ func (m *SimpleModel) runCustomCommand(cmd customcmd.Command, args []string) tea
 
 func (m *SimpleModel) resetDisplayHeader() {
 	m.displayContent = buildHeaderLines(m.config.Tools.Yolo)
+	m.clearedAt = 0
 	m.viewportDirty = true
 }
 
